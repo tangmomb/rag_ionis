@@ -260,6 +260,31 @@ class HelpersTest(unittest.TestCase):
         self.assertAlmostEqual(total, 1.5)
         self.assertEqual(unpriced, 1)
 
+    def test_llm_cost_prefers_the_cost_recorded_at_call_time(self) -> None:
+        spans = [
+            # Recorded cost includes a web-search fee the tokens cannot show.
+            {"attributes": {"llm.model_name": "mistral-large-4", "llm.token_count.prompt": 1_000_000,
+                            "llm.token_count.completion": 0, "llm.cost.total": 0.79}},
+            # Older span without the attribute: priced again from its tokens.
+            {"attributes": {"llm.model_name": "mistral-medium-latest", "llm.token_count.prompt": 1_000_000,
+                            "llm.token_count.completion": 0}},
+        ]
+
+        total, unpriced = quality.estimated_cost_of_llm_spans(spans)
+
+        self.assertAlmostEqual(total, 0.79 + 1.5)
+        self.assertEqual(unpriced, 0)
+
+    def test_retrieval_cost_sums_priced_embedding_and_rerank_spans(self) -> None:
+        spans = [
+            {"name": "retrieval.embedding", "attributes": {"llm.cost.total": 0.0001}},
+            {"name": "retrieval.rerank", "attributes": {"llm.cost.total": 0.002}},
+            # Spans recorded before costs were added carry no attribute.
+            {"name": "retrieval.rerank", "attributes": {}},
+        ]
+
+        self.assertAlmostEqual(quality.retrieval_cost_of_spans(spans), 0.0021)
+
 
 class ReportMetricsTest(unittest.TestCase):
     def test_metrics_are_json_serializable_numbers(self) -> None:
@@ -299,6 +324,25 @@ class ReportMetricsTest(unittest.TestCase):
 
         self.assertIsNone(metrics["traffic_faithfulness"])
         self.assertNotIn("canary_asked", metrics)
+        self.assertIsNone(metrics["average_cost_per_request_usd"])
+
+    def test_average_cost_includes_embedding_and_rerank(self) -> None:
+        metrics = quality.report_metrics(
+            day=date(2026, 11, 17),
+            requests=4,
+            errors=0,
+            answer_ready_ms=[],
+            traffic_cost_usd=0.012,
+            retrieval_cost_usd=0.008,
+            feedback=(0, 0),
+            traffic_judge=quality.JudgeSummary(),
+            canary=None,
+            canary_judge=None,
+            judge_model="j",
+        )
+
+        self.assertEqual(metrics["traffic_retrieval_cost_usd"], 0.008)
+        self.assertEqual(metrics["average_cost_per_request_usd"], 0.005)
 
 
 class ReportTest(unittest.TestCase):
@@ -326,6 +370,17 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(anomalies, [])
         self.assertTrue(message.startswith("🟢"))
         self.assertIn("Canari : 10/10 réponses, fidélité 100%", message)
+
+    def test_report_shows_average_cost_per_question(self) -> None:
+        message, _ = self.report(traffic_cost_usd=0.02, retrieval_cost_usd=0.008)
+
+        # (0.02 + 0.008) / 4 requests
+        self.assertIn("Coût moyen par question : 0.0070 $ (LLM + embedding et rerank 0.008 $)", message)
+
+    def test_report_without_traffic_has_no_average_cost(self) -> None:
+        message, _ = self.report(requests=0)
+
+        self.assertIn("Coût moyen par question : —", message)
 
     def test_budget_errors_and_low_canary_quality_are_anomalies(self) -> None:
         message, anomalies = self.report(

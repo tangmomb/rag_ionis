@@ -470,14 +470,30 @@ def run_canary(questions: Sequence[str], *, delay_seconds: float) -> CanarySumma
     return summary
 
 
+def _recorded_cost(attributes: Mapping[str, Any]) -> float | None:
+    cost = attributes.get("llm.cost.total")
+    if isinstance(cost, (int, float)) and not isinstance(cost, bool):
+        return float(cost)
+    return None
+
+
 def estimated_cost_of_llm_spans(spans: Iterable[Mapping[str, Any]]) -> tuple[float, int]:
-    """Sum the estimated cost of LLM spans; returns (usd, unpriced span count)."""
+    """Sum the estimated cost of LLM spans; returns (usd, unpriced span count).
+
+    Uses the llm.cost.total written when the call was made, which also counts
+    connector tokens and web-search fees. Spans without it (older spans) are
+    priced again from their token counts.
+    """
     from interface.backend.llm_providers import estimated_llm_cost_usd
 
     total = 0.0
     unpriced = 0
     for span in spans:
         attributes = span.get("attributes") or {}
+        recorded = _recorded_cost(attributes)
+        if recorded is not None:
+            total += recorded
+            continue
         cost = estimated_llm_cost_usd(
             attributes.get("llm.model_name"),
             attributes.get("llm.token_count.prompt"),
@@ -488,6 +504,19 @@ def estimated_cost_of_llm_spans(spans: Iterable[Mapping[str, Any]]) -> tuple[flo
             continue
         total += sum(cost)
     return total, unpriced
+
+
+# Spans priced outside the LLM calls (question embedding, Cohere rerank).
+RETRIEVAL_COST_SPAN_NAMES = ("retrieval.embedding", "retrieval.rerank")
+
+
+def retrieval_cost_of_spans(spans: Iterable[Mapping[str, Any]]) -> float:
+    """Sum the llm.cost.total recorded on embedding and rerank spans."""
+    return sum(_recorded_cost(span.get("attributes") or {}) or 0.0 for span in spans)
+
+
+def average_cost_per_request(llm_cost_usd: float, retrieval_cost_usd: float, requests: int) -> float | None:
+    return (llm_cost_usd + retrieval_cost_usd) / requests if requests else None
 
 
 def feedback_counts(start: datetime, end: datetime) -> tuple[int, int]:
@@ -531,8 +560,10 @@ def build_report(
     budget_usd: float,
     min_faithfulness: float,
     max_canary_failures: int,
+    retrieval_cost_usd: float = 0.0,
 ) -> tuple[str, list[str]]:
     anomalies: list[str] = []
+    average_cost = average_cost_per_request(traffic_cost_usd, retrieval_cost_usd, requests)
     if errors:
         anomalies.append(f"{errors} requête(s) en erreur")
     if traffic_cost_usd > budget_usd:
@@ -542,6 +573,9 @@ def build_report(
         f"Latence réponse prête : p50 {_format_ms(percentile(answer_ready_ms, 50))}, "
         f"p95 {_format_ms(percentile(answer_ready_ms, 95))}",
         f"Coût LLM estimé : {traffic_cost_usd:.3f} $ (budget {budget_usd:.2f} $)",
+        f"Coût moyen par question : "
+        + (f"{average_cost:.4f} $" if average_cost is not None else "—")
+        + f" (LLM + embedding et rerank {retrieval_cost_usd:.3f} $)",
         f"Votes : {feedback[0]} 👍 / {feedback[1]} 👎",
         f"Juge (trafic) : fidélité {_format_score(mean(traffic_judge.faithfulness))}, "
         f"pertinence {_format_score(mean(traffic_judge.relevance))} "
@@ -634,6 +668,17 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         limit=SPAN_LIMIT,
     )
     traffic_cost_usd, _unpriced = estimated_cost_of_llm_spans(llm_spans)
+    retrieval_cost_usd = retrieval_cost_of_spans(
+        span
+        for name in RETRIEVAL_COST_SPAN_NAMES
+        for span in client.spans.get_spans(
+            project_identifier=TRAFFIC_PROJECT,
+            name=name,
+            start_time=start,
+            end_time=end,
+            limit=SPAN_LIMIT,
+        )
+    )
     answer_ready_ms = [
         float(value)
         for span in root_spans
@@ -654,6 +699,7 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         errors=errors,
         answer_ready_ms=answer_ready_ms,
         traffic_cost_usd=traffic_cost_usd,
+        retrieval_cost_usd=retrieval_cost_usd,
         feedback=feedback,
         traffic_judge=traffic_judge,
         canary=canary,
@@ -670,6 +716,7 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         errors=errors,
         answer_ready_ms=answer_ready_ms,
         traffic_cost_usd=traffic_cost_usd,
+        retrieval_cost_usd=retrieval_cost_usd,
         feedback=feedback,
         traffic_judge=traffic_judge,
         canary=canary,
@@ -697,8 +744,10 @@ def report_metrics(
     canary: CanarySummary | None,
     canary_judge: JudgeSummary | None,
     judge_model: str,
+    retrieval_cost_usd: float = 0.0,
 ) -> dict[str, Any]:
     """Numbers stored in monitoring.reports, to chart quality over time."""
+    average_cost = average_cost_per_request(traffic_cost_usd, retrieval_cost_usd, requests)
     metrics: dict[str, Any] = {
         "day": day.isoformat(),
         "requests": requests,
@@ -706,6 +755,8 @@ def report_metrics(
         "answer_ready_p50_ms": percentile(answer_ready_ms, 50),
         "answer_ready_p95_ms": percentile(answer_ready_ms, 95),
         "traffic_cost_usd": round(traffic_cost_usd, 6),
+        "traffic_retrieval_cost_usd": round(retrieval_cost_usd, 6),
+        "average_cost_per_request_usd": round(average_cost, 6) if average_cost is not None else None,
         "feedback_positive": feedback[0],
         "feedback_negative": feedback[1],
         "judge_model": judge_model,

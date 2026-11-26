@@ -45,12 +45,6 @@ class LlmProviderTests(unittest.TestCase):
         ):
             llm_providers.provider_for_model("custom-model")
 
-    def test_structured_schema_has_a_function_name_for_langchain(self) -> None:
-        schema = llm_providers.langchain_response_schema({"type": "object"})
-
-        self.assertEqual(schema["title"], "rag_response")
-        self.assertEqual(schema["type"], "object")
-
     def test_structured_response_rejects_missing_required_keys(self) -> None:
         with self.assertRaisesRegex(ValueError, "topic"):
             llm_providers.validate_structured_response(
@@ -107,8 +101,8 @@ class LlmProviderTests(unittest.TestCase):
         trace_context = MagicMock()
         trace_context.__enter__.return_value = operation
         response = SimpleNamespace(
-            content="Réponse claire",
-            usage_metadata={
+            output_text="Réponse claire",
+            usage={
                 "input_tokens": 12,
                 "output_tokens": 4,
                 "total_tokens": 16,
@@ -124,7 +118,7 @@ class LlmProviderTests(unittest.TestCase):
             "trace_operation",
             return_value=trace_context,
         ) as trace:
-            result = llm_providers.invoke_langchain_model(
+            result = llm_providers.invoke_traced_model(
                 "openai",
                 "gpt-5.6-terra",
                 messages,
@@ -174,7 +168,7 @@ class LlmProviderTests(unittest.TestCase):
             "trace_operation",
             return_value=trace_context,
         ):
-            llm_providers.invoke_langchain_model(
+            llm_providers.invoke_traced_model(
                 "mistral",
                 "mistral-medium-latest",
                 [{"role": "user", "content": "Bonjour"}],
@@ -313,21 +307,6 @@ class LlmProviderTests(unittest.TestCase):
 
         self.assertEqual(extracted, usage)
 
-    def test_traced_invocation_parameters_exclude_credentials_and_timeouts(self) -> None:
-        parameters = llm_providers.traced_invocation_parameters(
-            {
-                "model": "gpt-5.6-terra",
-                "api_key": "secret",
-                "timeout": 300,
-                "max_completion_tokens": 500,
-            }
-        )
-
-        self.assertEqual(
-            parameters,
-            {"model": "gpt-5.6-terra", "max_completion_tokens": 500},
-        )
-
     def test_every_llm_invocation_gets_its_own_structured_phoenix_attributes(self) -> None:
         operations = [MagicMock(), MagicMock()]
         contexts = []
@@ -336,8 +315,8 @@ class LlmProviderTests(unittest.TestCase):
             context.__enter__.return_value = operation
             contexts.append(context)
         responses = [
-            SimpleNamespace(content="Première réponse", usage_metadata={}),
-            SimpleNamespace(content="Deuxième réponse", usage_metadata={}),
+            SimpleNamespace(output_text="Première réponse", usage={}),
+            SimpleNamespace(output_text="Deuxième réponse", usage={}),
         ]
 
         with patch.object(
@@ -346,7 +325,7 @@ class LlmProviderTests(unittest.TestCase):
             side_effect=contexts,
         ) as trace:
             for response in responses:
-                llm_providers.invoke_langchain_model(
+                llm_providers.invoke_traced_model(
                     "openai",
                     "gpt-5.6-terra",
                     [{"role": "user", "content": "Question"}],
@@ -371,7 +350,17 @@ class LlmProviderTests(unittest.TestCase):
                 expected_output,
             )
 
-    def test_openai_uses_langchain_chat_model_and_normalizes_response(self) -> None:
+    def openai_call(self, sdk_response: object, environment: dict[str, str], **kwargs):
+        client = Mock()
+        client.responses.create.return_value = sdk_response
+        with (
+            patch.dict(os.environ, {"OPENAI_API_KEY": "secret", **environment}, clear=False),
+            patch.object(llm_providers, "OpenAI", return_value=client) as openai_client,
+        ):
+            response = llm_providers.create_llm_response(**kwargs)
+        return response, openai_client.call_args.kwargs, client.responses.create.call_args.kwargs
+
+    def test_openai_uses_the_responses_api_and_normalizes_response(self) -> None:
         raw = {
             "id": "resp_123",
             "output": [
@@ -383,116 +372,117 @@ class LlmProviderTests(unittest.TestCase):
                 }
             ],
         }
-        sdk_response = SimpleNamespace(content="OpenAI", model_dump=lambda mode: raw)
-        client = Mock()
-        client.invoke.return_value = sdk_response
-        with (
-            patch.dict(
-                os.environ,
-                {
-                    "OPENAI_API_KEY": "secret",
-                    "OPENAI_SERVICE_TIER": "",
-                },
-                clear=False,
-            ),
-            patch.object(llm_providers, "ChatOpenAI", return_value=client) as chat_openai,
-        ):
-            response = llm_providers.create_llm_response(
-                model="gpt-5.6-sol",
-                input="Bonjour",
-                max_output_tokens=200,
-                store=False,
-            )
+        sdk_response = SimpleNamespace(output_text="OpenAI", model_dump=lambda mode: raw)
+
+        response, client_options, request = self.openai_call(
+            sdk_response,
+            {"OPENAI_SERVICE_TIER": ""},
+            model="gpt-5.6-sol",
+            input="Bonjour",
+            max_output_tokens=200,
+            store=False,
+        )
 
         self.assertEqual(response.output_text, "OpenAI")
         self.assertEqual(response.raw_payload, raw)
-        request = chat_openai.call_args.kwargs
+        self.assertEqual(client_options["api_key"], "secret")
         self.assertEqual(request["model"], "gpt-5.6-sol")
-        self.assertEqual(
-            client.invoke.call_args.args[0],
-            [{"role": "user", "content": "Bonjour"}],
-        )
-        self.assertEqual(request["max_completion_tokens"], 200)
+        self.assertEqual(request["input"], [{"role": "user", "content": "Bonjour"}])
+        self.assertEqual(request["max_output_tokens"], 200)
         self.assertFalse(request["store"])
         self.assertEqual(request["service_tier"], "fast")
 
     def test_openai_forwards_reasoning_and_verbosity(self) -> None:
-        sdk_response = SimpleNamespace(content="OpenAI", model_dump=lambda mode: {})
-        client = Mock()
-        client.invoke.return_value = sdk_response
-        with (
-            patch.dict(os.environ, {"OPENAI_API_KEY": "secret"}, clear=False),
-            patch.object(llm_providers, "ChatOpenAI", return_value=client) as chat_openai,
-        ):
-            llm_providers.create_llm_response(
-                model="gpt-5.6-luna",
-                input="Bonjour",
-                reasoning_effort="none",
-                verbosity="low",
-            )
+        sdk_response = SimpleNamespace(output_text="OpenAI", model_dump=lambda mode: {})
 
-        request = chat_openai.call_args.kwargs
-        self.assertEqual(request["reasoning_effort"], "none")
-        self.assertEqual(request["verbosity"], "low")
-        self.assertTrue(request["use_responses_api"])
+        _, _, request = self.openai_call(
+            sdk_response,
+            {},
+            model="gpt-5.6-luna",
+            input="Bonjour",
+            reasoning_effort="none",
+            verbosity="low",
+        )
+
+        self.assertEqual(request["reasoning"], {"effort": "none"})
+        self.assertEqual(request["text"], {"verbosity": "low"})
+
+    def test_openai_requests_and_validates_structured_output(self) -> None:
+        schema = {
+            "type": "object",
+            "properties": {"topic": {"type": "string"}},
+            "required": ["topic"],
+        }
+        sdk_response = SimpleNamespace(
+            output_text='{"topic": "pâtisserie"}',
+            model_dump=lambda mode: {},
+        )
+
+        response, _, request = self.openai_call(
+            sdk_response,
+            {},
+            model="gpt-5.6-sol",
+            input="Bonjour",
+            response_schema=schema,
+        )
+
+        self.assertEqual(
+            request["text"]["format"],
+            {"type": "json_schema", "name": "rag_response", "schema": schema, "strict": True},
+        )
+        self.assertEqual(response.output_text, '{"topic": "pâtisserie"}')
+
+    def test_openai_rejects_structured_output_missing_required_keys(self) -> None:
+        sdk_response = SimpleNamespace(output_text="{}", model_dump=lambda mode: {})
+
+        with self.assertRaisesRegex(llm_providers.LLMProviderError, "topic"):
+            self.openai_call(
+                sdk_response,
+                {},
+                model="gpt-5.6-sol",
+                input="Bonjour",
+                response_schema={"type": "object", "required": ["topic"]},
+            )
 
     def test_openai_uses_configured_regional_base_url(self) -> None:
-        sdk_response = SimpleNamespace(content="OpenAI", model_dump=lambda mode: {})
-        client = Mock()
-        client.invoke.return_value = sdk_response
-        with (
-            patch.dict(os.environ, {"OPENAI_API_KEY": "secret"}, clear=False),
-            patch.object(llm_providers, "ChatOpenAI", return_value=client) as chat_openai,
-        ):
-            llm_providers.create_llm_response(
-                model="gpt-5.6-sol",
-                input="Bonjour",
-                openai_base_url="https://eu.api.openai.com/v1",
-            )
+        sdk_response = SimpleNamespace(output_text="OpenAI", model_dump=lambda mode: {})
 
-        self.assertEqual(chat_openai.call_args.kwargs["base_url"], "https://eu.api.openai.com/v1")
+        _, client_options, _ = self.openai_call(
+            sdk_response,
+            {},
+            model="gpt-5.6-sol",
+            input="Bonjour",
+            openai_base_url="https://eu.api.openai.com/v1",
+        )
+
+        self.assertEqual(client_options["base_url"], "https://eu.api.openai.com/v1")
 
     def test_openai_request_tier_overrides_environment_tier(self) -> None:
-        sdk_response = SimpleNamespace(content="OpenAI", model_dump=lambda mode: {})
-        client = Mock()
-        client.invoke.return_value = sdk_response
-        with (
-            patch.dict(
-                os.environ,
-                {"OPENAI_API_KEY": "secret", "OPENAI_SERVICE_TIER": "default"},
-                clear=False,
-            ),
-            patch.object(llm_providers, "ChatOpenAI", return_value=client) as chat_openai,
-        ):
-            llm_providers.create_llm_response(
-                model="gpt-5.6-sol",
-                input="Bonjour",
-                openai_service_tier="fast",
-            )
+        sdk_response = SimpleNamespace(output_text="OpenAI", model_dump=lambda mode: {})
 
-        self.assertEqual(chat_openai.call_args.kwargs["service_tier"], "fast")
+        _, _, request = self.openai_call(
+            sdk_response,
+            {"OPENAI_SERVICE_TIER": "default"},
+            model="gpt-5.6-sol",
+            input="Bonjour",
+            openai_service_tier="fast",
+        )
+
+        self.assertEqual(request["service_tier"], "fast")
 
     def test_openai_uses_configured_fast_service_tier(self) -> None:
-        sdk_response = SimpleNamespace(content="OpenAI", model_dump=lambda mode: {"service_tier": "priority"})
-        client = Mock()
-        client.invoke.return_value = sdk_response
-        with (
-            patch.dict(
-                os.environ,
-                {
-                    "OPENAI_API_KEY": "secret",
-                    "OPENAI_SERVICE_TIER": "fast",
-                },
-                clear=False,
-            ),
-            patch.object(llm_providers, "ChatOpenAI", return_value=client) as chat_openai,
-        ):
-            llm_providers.create_llm_response(
-                model="gpt-5.6-sol",
-                input="Bonjour",
-            )
+        sdk_response = SimpleNamespace(
+            output_text="OpenAI",
+            model_dump=lambda mode: {"service_tier": "priority"},
+        )
 
-        request = chat_openai.call_args.kwargs
+        _, _, request = self.openai_call(
+            sdk_response,
+            {"OPENAI_SERVICE_TIER": "fast"},
+            model="gpt-5.6-sol",
+            input="Bonjour",
+        )
+
         self.assertEqual(request["service_tier"], "fast")
 
     def test_mistral_uses_official_chat_sdk(self) -> None:

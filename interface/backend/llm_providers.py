@@ -9,8 +9,8 @@ from dataclasses import dataclass
 from typing import Any, Callable, Iterator, Literal, Protocol, Sequence
 from google import genai
 from google.genai import types as google_types
-from langchain_openai import ChatOpenAI
 from mistralai.client import Mistral
+from openai import OpenAI
 
 from interface.backend.telemetry import trace_operation
 
@@ -293,11 +293,6 @@ def normalize_messages(input_value: Any) -> list[dict[str, str]]:
     return messages or [{"role": "user", "content": ""}]
 
 
-def langchain_response_schema(schema: dict[str, Any]) -> dict[str, Any]:
-    """Give function-calling providers the name LangChain requires."""
-    return {"title": "rag_response", **schema}
-
-
 def validate_structured_response(
     value: Any,
     schema: dict[str, Any],
@@ -341,7 +336,7 @@ def validate_structured_response(
     return value
 
 
-def invoke_langchain_model(
+def invoke_traced_model(
     provider: LLMProvider,
     model: str,
     messages: list[dict[str, str]],
@@ -349,7 +344,7 @@ def invoke_langchain_model(
     *,
     invocation_parameters: dict[str, Any] | None = None,
 ) -> Any:
-    """Create one provider-level Phoenix LLM span, without LangChain internals."""
+    """Create one provider-level Phoenix LLM span around a provider SDK call."""
     with trace_operation(
         model,
         kind="LLM",
@@ -362,21 +357,15 @@ def invoke_langchain_model(
         },
     ) as operation:
         add_llm_message_attributes(operation, "llm.input_messages", messages)
-        result = invoke()
-        operation.set_output(result)
-        response = raw_langchain_response(result)
-        output_text = (
-            extract_mistral_text(response.model_dump(mode="json"))
-            if provider == "mistral" and hasattr(response, "model_dump")
-            else langchain_result_text(result)
-        )
+        response = invoke()
+        operation.set_output(response)
         add_llm_message_attributes(
             operation,
             "llm.output_messages",
-            [{"role": "assistant", "content": output_text}],
+            [{"role": "assistant", "content": response_output_text(provider, response)}],
         )
         add_llm_usage_attributes(operation, response, model=model)
-        return result
+        return response
 
 
 def add_llm_message_attributes(
@@ -391,16 +380,22 @@ def add_llm_message_attributes(
         operation.set_attribute(f"{prefix}.content", message["content"])
 
 
-def raw_langchain_response(result: Any) -> Any:
-    if isinstance(result, dict) and result.get("raw") is not None:
-        return result["raw"]
-    return result
+def response_payload(response: Any) -> dict[str, Any]:
+    if hasattr(response, "model_dump"):
+        payload = response.model_dump(mode="json")
+        if isinstance(payload, dict):
+            return payload
+    return response if isinstance(response, dict) else {}
 
 
-def langchain_result_text(result: Any) -> str:
-    if isinstance(result, dict) and result.get("parsed") is not None:
-        return json.dumps(result["parsed"], ensure_ascii=False)
-    return content_text(getattr(raw_langchain_response(result), "content", "")).strip()
+def response_output_text(provider: LLMProvider, response: Any) -> str:
+    if provider == "mistral":
+        return extract_mistral_text(response_payload(response))
+    # The OpenAI SDK exposes output_text as a property, absent from model_dump.
+    output_text = getattr(response, "output_text", None)
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text.strip()
+    return extract_openai_text(response_payload(response))
 
 
 def add_llm_usage_attributes(
@@ -409,7 +404,7 @@ def add_llm_usage_attributes(
     *,
     model: str | None = None,
 ) -> None:
-    """Record usage from LangChain and provider-native response shapes."""
+    """Record usage from the provider SDK response shapes."""
     usage = usage_from_response(response)
     prompt_tokens = usage_value(usage, "input_tokens", "prompt_tokens")
     completion_tokens = usage_value(usage, "output_tokens", "completion_tokens")
@@ -557,9 +552,6 @@ def usage_from_response(response: Any) -> Any:
         usage = getattr(response, attribute_name, None)
         if usage is not None:
             return usage
-    metadata = getattr(response, "response_metadata", None)
-    if isinstance(metadata, dict) and metadata.get("token_usage") is not None:
-        return metadata["token_usage"]
     data = getattr(response, "data", None)
     if data is not None:
         usage = usage_from_response(data)
@@ -583,15 +575,6 @@ def usage_value(usage: Any, *names: str) -> int | None:
         if isinstance(value, int):
             return value
     return None
-
-
-def traced_invocation_parameters(options: dict[str, Any]) -> dict[str, Any]:
-    """Keep useful request options in Phoenix without exposing credentials."""
-    return {
-        key: value
-        for key, value in options.items()
-        if key not in {"api_key", "timeout", "request_timeout"}
-    }
 
 
 def extract_openai_text(payload: dict[str, Any]) -> str:
@@ -636,6 +619,17 @@ def extract_mistral_text(payload: dict[str, Any]) -> str:
     return "\n".join(pieces).strip()
 
 
+def traced_openai_parameters(options: dict[str, Any], base_url: str | None) -> dict[str, Any]:
+    """Request options for Phoenix, without the messages (already traced) or the schema body."""
+    traced = {key: value for key, value in options.items() if key != "input"}
+    if base_url is not None:
+        traced["base_url"] = base_url
+    text_options = traced.get("text")
+    if isinstance(text_options, dict) and "format" in text_options:
+        traced["text"] = {**text_options, "format": "json_schema"}
+    return traced
+
+
 def call_openai(
     model: str,
     messages: list[dict[str, str]],
@@ -648,69 +642,61 @@ def call_openai(
     base_url: str | None,
     service_tier_override: str | None,
 ) -> LLMResponse:
-    options: dict[str, Any] = add_runtime_limits(
-        {
-            "model": model,
-            "api_key": api_key,
-            "timeout": configured_request_timeout_seconds(),
-        }
+    client_options: dict[str, Any] = add_runtime_limits(
+        {"api_key": api_key, "timeout": configured_request_timeout_seconds()}
     )
+    if base_url is not None:
+        client_options["base_url"] = base_url
+    # Responses API: system messages stay in `input`, structured output and
+    # verbosity go under `text`, the reasoning effort under `reasoning`.
+    options: dict[str, Any] = {"model": model, "input": messages}
     service_tier = service_tier_override or configured_openai_service_tier()
     if service_tier is not None:
         options["service_tier"] = service_tier
     if max_output_tokens is not None:
-        options["max_completion_tokens"] = max_output_tokens
+        options["max_output_tokens"] = max_output_tokens
     if store is not None:
         options["store"] = store
     if reasoning_effort is not None:
-        options["reasoning_effort"] = reasoning_effort
+        options["reasoning"] = {"effort": reasoning_effort}
+    text_options: dict[str, Any] = {}
     if verbosity is not None:
-        options["verbosity"] = verbosity
-    if base_url is not None:
-        options["base_url"] = base_url
-    if reasoning_effort is not None or verbosity is not None:
-        # These controls are Responses API fields: LangChain serializes them as
-        # reasoning={"effort": ...} and text={"verbosity": ...}.
-        options["use_responses_api"] = True
+        text_options["verbosity"] = verbosity
+    if response_schema is not None:
+        text_options["format"] = {
+            "type": "json_schema",
+            "name": "rag_response",
+            "schema": response_schema,
+            "strict": True,
+        }
+    if text_options:
+        options["text"] = text_options
     try:
-        chat = ChatOpenAI(**options)
+        client = OpenAI(**client_options)
+        response = invoke_traced_model(
+            "openai",
+            model,
+            messages,
+            lambda: client.responses.create(**options),
+            invocation_parameters=traced_openai_parameters(options, base_url),
+        )
+        output_text = response_output_text("openai", response)
         if response_schema is not None:
-            structured_chat = chat.with_structured_output(
-                langchain_response_schema(response_schema),
-                method="json_schema",
-                include_raw=True,
-            )
-            result = invoke_langchain_model(
-                "openai",
-                model,
-                messages,
-                lambda: structured_chat.invoke(messages),
-                invocation_parameters={
-                    **traced_invocation_parameters(options),
-                    "response_format": "json_schema",
-                },
-            )
-            parsed = result["parsed"]
+            try:
+                parsed = json.loads(output_text)
+            except json.JSONDecodeError:
+                validate_structured_response(
+                    None, response_schema, "OpenAI", failure_reason="invalid_json"
+                )
             validate_structured_response(parsed, response_schema, "OpenAI")
-            response = result["raw"]
             output_text = json.dumps(parsed, ensure_ascii=False)
-        else:
-            response = invoke_langchain_model(
-                "openai",
-                model,
-                messages,
-                lambda: chat.invoke(messages),
-                invocation_parameters=traced_invocation_parameters(options),
-            )
-            output_text = content_text(response.content).strip()
     except Exception as exc:
         raise LLMProviderError("openai", str(exc)) from exc
-    payload = response.model_dump(mode="json") if hasattr(response, "model_dump") else {"content": output_text}
     return LLMResponse(
         provider="openai",
         model=model,
         output_text=output_text,
-        raw_payload=payload,
+        raw_payload=response_payload(response),
     )
 
 
@@ -750,7 +736,7 @@ def call_mistral(
             ttft_recorded = False
             fallback_response: Any | None = None
             last_stream_event: Any | None = None
-            # Streaming bypasses LangChain, so instrument the whole iterator here.
+            # A stream has no single response, so instrument the whole iterator here.
             # Otherwise Phoenix sees only the parent "generation" operation.
             with trace_operation(
                 model,
@@ -858,7 +844,7 @@ def call_mistral(
                     output_text=output_text,
                     raw_payload=raw_payload,
                 )
-        response = invoke_langchain_model(
+        response = invoke_traced_model(
             "mistral",
             model,
             messages,

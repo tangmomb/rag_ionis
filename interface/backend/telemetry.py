@@ -48,18 +48,6 @@ def configure_telemetry() -> None:
         try:
             from phoenix.otel import register
 
-            # Nettoie aussi un environnement local existant dans lequel
-            # l'instrumenteur LangChain aurait déjà été chargé. Il n'est plus
-            # installé par requirements-api.txt sur les nouveaux déploiements.
-            try:
-                from openinference.instrumentation.langchain import LangChainInstrumentor
-
-                langchain_instrumentor = LangChainInstrumentor()
-                if langchain_instrumentor.is_instrumented_by_opentelemetry:
-                    langchain_instrumentor.uninstrument()
-            except ImportError:
-                pass
-
             _TRACER_PROVIDER = register(
                 endpoint=endpoint,
                 project_name=project_name,

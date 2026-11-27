@@ -551,8 +551,65 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         "time": {"from": "now-24h", "to": "now"},
         "refresh": "5m",
         "schemaVersion": 39,
-        "panels": panels,
+        "panels": _group_in_rows(panels),
     }
+
+
+# Collapsible rows of the dashboard: (row title, folded?, [(panel title, x, y, w, h)]).
+# y is relative to the top of the row; the row bars themselves are added by _group_in_rows.
+DASHBOARD_ROWS = [
+    ("Infos", False, [("Infos", 0, 0, 24, INFOS_HEIGHT)]),
+    ("Trafic et latence", False, [
+        ("Questions répondues", 0, 0, 4, 4),
+        ("Questions en échec", 4, 0, 4, 4),
+        ("Réponses 5xx", 8, 0, 4, 4),
+        ("Refusées (429)", 12, 0, 4, 4),
+        ("Réponse prête p50", 16, 0, 4, 4),
+        ("Réponse prête p95", 20, 0, 4, 4),
+        ("Questions par heure", 0, 4, 12, 9),
+        ("Latence « réponse prête » (fenêtre 1 h)", 12, 4, 12, 9),
+        ("Codes HTTP ≥ 400", 0, 13, 24, 8),
+    ]),
+    ("Disponibilité", False, [
+        ("Santé des conteneurs", 0, 0, 12, HEALTH_ROW_HEIGHT),
+        ("Upptime : accès depuis l'extérieur", 12, 0, 12, HEALTH_ROW_HEIGHT),
+        ("Erreurs récentes (API et tâches)", 0, HEALTH_ROW_HEIGHT, 24, 8),
+    ]),
+    ("Qualité", True, [
+        ("Recall du golden dataset (seuil 80 %)", 0, 0, 12, 8),
+        ("Fidélité des réponses (seuil 80 %)", 12, 0, 12, 8),
+    ]),
+]
+
+
+def _group_in_rows(panels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Place the panels in DASHBOARD_ROWS. A folded row carries its panels inside it."""
+    by_title = {panel["title"]: panel for panel in panels}
+    placed = {title for _, _, layout in DASHBOARD_ROWS for title, *_ in layout}
+    missing = set(by_title) - placed
+    if missing:
+        raise ValueError(f"Panels without a row in DASHBOARD_ROWS: {sorted(missing)}")
+    result: list[dict[str, Any]] = []
+    y = 0
+    for row_id, (title, collapsed, layout) in enumerate(DASHBOARD_ROWS, start=1):
+        present = [item for item in layout if item[0] in by_title]
+        if not present:
+            continue  # e.g. Qualité without the Infinity plugin
+        row = {"type": "row", "id": 100 + row_id, "title": title, "collapsed": collapsed,
+               "gridPos": {"x": 0, "y": y, "w": 24, "h": 1}, "panels": []}
+        result.append(row)
+        y += 1
+        children = []
+        for panel_title, x, dy, w, h in present:
+            if panel_title == "Santé des conteneurs" and "Upptime : accès depuis l'extérieur" not in by_title:
+                w = 24  # no Infinity: the health timeline takes the whole row
+            children.append({**by_title[panel_title], "gridPos": {"x": x, "y": y + dy, "w": w, "h": h}})
+        if collapsed:
+            row["panels"] = children
+        else:
+            result.extend(children)
+        y += max(dy + h for _, _, dy, _, h in present)
+    return result
 
 
 # --------------------------------------------------------------------------- API Grafana

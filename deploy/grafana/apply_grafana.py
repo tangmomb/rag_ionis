@@ -47,6 +47,10 @@ API = '{app="rag-ionis", service="api"}'
 # One JSON line a minute from deploy/systemd/rag-ionis-container-health.py.
 HEALTH = '{app="rag-ionis", unit="rag-ionis-container-health.service"}'
 HEALTH_SERVICES = (("postgres", "Postgres"), ("api", "API"), ("phoenix", "Phoenix"))
+# Nightly backup (rag-ionis-backup.sh, VPS only) and weekly restore test logs.
+BACKUP = '{app="rag-ionis", unit="rag-ionis-backup.service"}'
+BACKUP_FAILURE = '{app="rag-ionis", unit="rag-ionis-notify-failure@rag-ionis-backup.service.service"}'
+RESTORE = '{app="rag-ionis", unit="rag-ionis-monitor@restore.service"}'
 # One JSON line every 10 min from deploy/systemd/rag-ionis-upptime-lastcheck.py.
 UPPTIME_LASTCHECK = '{app="rag-ionis", unit="rag-ionis-upptime-lastcheck.service"}'
 
@@ -361,6 +365,101 @@ def _upptime_last_check(uid: str) -> dict:
     }
 
 
+def _last_line_time(selector: str, match: str, window: str) -> str:
+    """Timestamp (ms) of the last log line containing `match`, for a "x hours ago" stat."""
+    return (
+        f'max_over_time({selector} |= "{match}" '
+        "| label_format ts=`{{ __timestamp__ | unixEpoch }}` "
+        f"| unwrap ts [{window}]) by () * 1000"
+    )
+
+
+def _status_stat(uid: str, title: str, expr: str, ok_text: str, bad_text: str) -> dict:
+    """Green ok_text when expr >= 1 (a success was logged), red bad_text at 0."""
+    return {
+        "type": "stat",
+        "title": title,
+        "gridPos": {"x": 0, "y": 0, "w": 4, "h": 4},
+        "datasource": _loki(uid),
+        "targets": [_target(uid, expr, instant=True)],
+        "fieldConfig": {
+            "defaults": {
+                "noValue": bad_text,
+                "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": None}, {"color": "green", "value": 1}]},
+                "mappings": [
+                    {"type": "range", "options": {"from": 1, "to": 1e12, "result": {"text": ok_text}}},
+                    {"type": "value", "options": {"0": {"text": bad_text}}},
+                ],
+            },
+            "overrides": [],
+        },
+        "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "background", "graphMode": "none", "textMode": "value"},
+    }
+
+
+def _value_stat(uid: str, title: str, expr: str, unit: str, no_value: str = "inconnu", red_above: float | None = None) -> dict:
+    steps = [{"color": "text", "value": None}]
+    if red_above is not None:
+        steps = [{"color": "green", "value": None}, {"color": "red", "value": red_above}]
+    return {
+        "type": "stat",
+        "title": title,
+        "gridPos": {"x": 0, "y": 0, "w": 3, "h": 4},
+        "datasource": _loki(uid),
+        "targets": [_target(uid, expr, instant=True)],
+        "fieldConfig": {
+            "defaults": {"unit": unit, "noValue": no_value, "thresholds": {"mode": "absolute", "steps": steps}},
+            "overrides": [],
+        },
+        "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "none", "textMode": "value"},
+    }
+
+
+def _backup_panels(uid: str) -> list[dict]:
+    def size(file: str) -> str:
+        return (
+            f'last_over_time({BACKUP} |= "{file} : " | regexp "{file} : (?P<size>[0-9]+) octets" '
+            "| unwrap size [26h]) by ()"
+        )
+
+    return [
+        _value_stat(uid, "Dernière sauvegarde réussie", _last_line_time(BACKUP, "terminée", "30d"), "dateTimeFromNow"),
+        _status_stat(
+            uid, "Sauvegarde des dernières 26 h",
+            f'sum(count_over_time({BACKUP} |= "terminée" [26h])) or vector(0)',
+            "réussie", "absente ou en échec",
+        ),
+        _value_stat(
+            uid, "Échecs sur 7 jours",
+            f'sum(count_over_time({BACKUP_FAILURE} |= "Email alert sent" [7d])) or vector(0)',
+            "short", no_value="0", red_above=1,
+        ),
+        _value_stat(uid, "Base Postgres", size("postgres.dump"), "decbytes"),
+        _value_stat(uid, "Base Phoenix", size("phoenix.db"), "decbytes"),
+        _value_stat(uid, "Dernier test de restauration", _last_line_time(RESTORE, "Report recorded: restore", "30d"), "dateTimeFromNow"),
+        _status_stat(
+            uid, "Test de restauration (8 j)",
+            f'sum(count_over_time({RESTORE} |= "Report recorded: restore (ok)" [8d])) or vector(0)',
+            "réussi", "absent ou en échec",
+        ),
+        {
+            "type": "logs",
+            "title": "Historique des sauvegardes et des tests",
+            "gridPos": {"x": 0, "y": 0, "w": 24, "h": 7},
+            "datasource": _loki(uid),
+            "targets": [
+                _target(
+                    uid,
+                    '{app="rag-ionis", unit=~"rag-ionis-backup.service|rag-ionis-monitor@restore.service'
+                    '|rag-ionis-notify-failure@rag-ionis-backup.service.service"} '
+                    '|~ "Sauvegarde .* terminée|Report recorded: restore|Email alert sent"',
+                )
+            ],
+            "options": {"showTime": True, "wrapLogMessage": True, "sortOrder": "Descending", "enableLogDetails": False},
+        },
+    ]
+
+
 # Straight segments between visible points, for the one-point-per-hour charts.
 HOURLY_LINE = {"drawStyle": "line", "lineInterpolation": "linear", "lineWidth": 2, "fillOpacity": 0,
                "showPoints": "always", "pointSize": 6}
@@ -465,6 +564,33 @@ PANEL_DESCRIPTIONS = {
         "rag-ionis-upptime-lastcheck du VPS. Upptime est programmé toutes les 5 min, mais sur le "
         "plan gratuit GitHub retarde ou saute ces lancements : en pratique quelques passages par jour."
     ),
+    "Dernière sauvegarde réussie": (
+        "Heure de la dernière ligne « Sauvegarde … terminée » écrite par la sauvegarde nocturne "
+        "(Postgres et Phoenix vers S3 Scaleway, chaque nuit entre 0 h 30 et 0 h 45)."
+    ),
+    "Sauvegarde des dernières 26 h": (
+        "Vert si une sauvegarde s'est terminée dans les dernières 26 h. Rouge si elle a échoué ou "
+        "n'a pas tourné (timer arrêté, VPS éteint)."
+    ),
+    "Échecs sur 7 jours": (
+        "Nombre d'e-mails d'échec envoyés pour la sauvegarde sur 7 jours "
+        "(rag-ionis-notify-failure). Rouge dès 1."
+    ),
+    "Base Postgres": "Taille du fichier postgres.dump envoyé lors de la dernière sauvegarde.",
+    "Base Phoenix": "Taille du fichier phoenix.db (traces) envoyé lors de la dernière sauvegarde.",
+    "Dernier test de restauration": (
+        "Heure du dernier test de restauration (chaque lundi à 1 h 15) : la dernière sauvegarde est "
+        "téléchargée et restaurée dans une base jetable pour vérifier qu'elle est utilisable."
+    ),
+    "Test de restauration (8 j)": (
+        "Vert si un test de restauration a réussi dans les 8 derniers jours. Rouge s'il a échoué, "
+        "signalé une anomalie ou n'a pas tourné."
+    ),
+    "Historique des sauvegardes et des tests": (
+        "Une ligne par sauvegarde terminée, par test de restauration (ok, anomaly ou failed) et par "
+        "e-mail d'échec de sauvegarde, les plus récentes en haut. Limité à la durée de conservation "
+        "des logs dans Grafana Cloud."
+    ),
     "Questions par heure": (
         "Un point par heure : nombre de lignes « rag_answered » (répondues) et « rag_failed » "
         "(en échec) de l'API pendant cette heure. Une heure sans question est à 0."
@@ -515,6 +641,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 20, unit="ms", red_above=10_000),
         _health_timeline(loki_uid, top + 4),
         _upptime_last_check(loki_uid),
+        *_backup_panels(loki_uid),
         _timeseries(
             "Questions par heure",
             {"x": 0, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
@@ -623,6 +750,16 @@ DASHBOARD_ROWS = [
         ("Upptime : accès depuis l'extérieur", 12, 0, 9, HEALTH_ROW_HEIGHT),
         ("Dernier check Upptime", 21, 0, 3, HEALTH_ROW_HEIGHT),
         ("Erreurs récentes (API et tâches)", 0, HEALTH_ROW_HEIGHT, 24, 8),
+    ]),
+    ("Sauvegarde", False, [
+        ("Dernière sauvegarde réussie", 0, 0, 4, 4),
+        ("Sauvegarde des dernières 26 h", 4, 0, 4, 4),
+        ("Échecs sur 7 jours", 8, 0, 3, 4),
+        ("Base Postgres", 11, 0, 3, 4),
+        ("Base Phoenix", 14, 0, 3, 4),
+        ("Dernier test de restauration", 17, 0, 3, 4),
+        ("Test de restauration (8 j)", 20, 0, 4, 4),
+        ("Historique des sauvegardes et des tests", 0, 4, 24, 7),
     ]),
     ("Qualité", True, [
         ("Recall du golden dataset (seuil 80 %)", 0, 0, 12, 8),

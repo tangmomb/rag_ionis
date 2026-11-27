@@ -735,7 +735,8 @@ PANEL_DESCRIPTIONS = {
     "Erreurs (vidéos)": "Vidéos en erreur lors de la dernière mise à jour. Rouge dès 1.",
     "Dernière mise à jour des stats": (
         "Heure du dernier rafraîchissement des statistiques YouTube (vues, likes, commentaires). "
-        "Le timer passe chaque soir à 21 h et ne relance que si la dernière réussite date de 3 jours."
+        "Le timer passe chaque soir à 21 h et ne relance que si la dernière réussite date d'environ "
+        "3 jours (3 jours moins 1 h de marge)."
     ),
     "Vidéos suivies": "Nombre de vidéos du corpus dont les statistiques ont été relevées.",
     "Erreurs (stats)": "Vidéos en erreur lors du dernier rafraîchissement des statistiques. Rouge dès 1.",

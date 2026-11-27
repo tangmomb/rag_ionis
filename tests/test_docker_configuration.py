@@ -140,7 +140,8 @@ class VpsConfigurationTests(unittest.TestCase):
         self.assertIn("--profile jobs run --rm updater", update_script)
         self.assertIn("pipeline.update_stats", update_script)
         self.assertIn("pipeline.update_videos", update_script)
-        self.assertIn("3 * 24 * 60 * 60", update_script)
+        # Three days minus a margin, so the run on the third evening is not skipped.
+        self.assertIn("3 * 24 * 60 * 60 - 60 * 60", update_script)
 
     def test_systemd_timers_are_persistent_and_installed_by_deployment(self) -> None:
         stats_timer = (SYSTEMD_DIR / "rag-ionis-stats.timer").read_text(encoding="utf-8")

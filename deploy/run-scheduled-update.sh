@@ -10,7 +10,10 @@ update_type="$1"
 case "${update_type}" in
   stats)
     module="pipeline.update_stats"
-    minimum_interval_seconds=$((3 * 24 * 60 * 60))
+    # The timer fires daily at 21:00 but a run ends a few minutes later: without
+    # the one-hour margin, the third evening falls just short of 3 days and is
+    # skipped, so the stats only refreshed every 4 days.
+    minimum_interval_seconds=$((3 * 24 * 60 * 60 - 60 * 60))
     ;;
   videos)
     module="pipeline.update_videos"

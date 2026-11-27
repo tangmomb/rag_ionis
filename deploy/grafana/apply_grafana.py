@@ -361,6 +361,11 @@ def _upptime_last_check(uid: str) -> dict:
     }
 
 
+# Straight segments between visible points, for the one-point-per-hour charts.
+HOURLY_LINE = {"drawStyle": "line", "lineInterpolation": "linear", "lineWidth": 2, "fillOpacity": 0,
+               "showPoints": "always", "pointSize": 6}
+
+
 def _timeseries(title: str, grid: dict, datasource: dict, targets: list, unit: str = "short", **defaults) -> dict:
     return {
         "type": "timeseries",
@@ -461,11 +466,13 @@ PANEL_DESCRIPTIONS = {
         "plan gratuit GitHub retarde ou saute ces lancements : en pratique quelques passages par jour."
     ),
     "Questions par heure": (
-        "Nombre de lignes « rag_answered » et « rag_failed » de l'API, heure par heure."
+        "Un point par heure : nombre de lignes « rag_answered » (répondues) et « rag_failed » "
+        "(en échec) de l'API pendant cette heure. Une heure sans question est à 0."
     ),
-    "Latence « réponse prête » (fenêtre 1 h)": (
-        "Médiane (p50) et 95e percentile (p95) du champ rag_answer_ready_ms, calculés sur l'heure "
-        "écoulée à chaque point. La ligne rouge marque l'objectif de 10 s."
+    "Latence « réponse prête » par heure": (
+        "Un point par heure, calculé sur les questions de cette heure : médiane (p50, la moitié des "
+        "réponses sont prêtes plus vite) et p95 (95 % plus vite) du champ rag_answer_ready_ms. "
+        "Pas de point pour une heure sans question. La ligne rouge marque l'objectif de 10 s."
     ),
     "Recall du golden dataset (seuil 80 %)": (
         "Ne vient pas des logs : lit l'historique des rapports (/api/monitoring/history). Part des "
@@ -512,21 +519,34 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
             "Questions par heure",
             {"x": 0, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
             loki,
-            [_target(loki_uid, f'sum by (rag_event) (count_over_time({API} | rag_event=~"rag_answered|rag_failed" [1h]))', "{{rag_event}}")],
-            custom={"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}},
-        ),
+            [
+                # One point per hour, counted on that hour only; "or vector(0)" draws quiet hours at 0.
+                _target(loki_uid, f'sum(count_over_time({answered} [$__interval])) or vector(0)', "Répondues"),
+                {
+                    **_target(loki_uid, f'sum(count_over_time({API} | rag_event="rag_failed" [$__interval])) or vector(0)', "En échec"),
+                    "refId": "B",
+                },
+            ],
+            custom=HOURLY_LINE,
+            min=0,
+            decimals=0,
+        )
+        | {"interval": "1h"},
         _timeseries(
-            "Latence « réponse prête » (fenêtre 1 h)",
+            "Latence « réponse prête » par heure",
             {"x": 12, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
             loki,
             [
-                _target(loki_uid, f"quantile_over_time(0.5, {ready} [1h]) by ()", "p50"),
-                {**_target(loki_uid, f"quantile_over_time(0.95, {ready} [1h]) by ()", "p95"), "refId": "B"},
+                _target(loki_uid, f"quantile_over_time(0.5, {ready} [$__interval]) by ()", "Médiane (p50)"),
+                {**_target(loki_uid, f"quantile_over_time(0.95, {ready} [$__interval]) by ()", "p95"), "refId": "B"},
             ],
             unit="ms",
-            custom={"thresholdsStyle": {"mode": "line"}},
+            min=0,
+            # Hours without a question have no point: the line joins the hours around them.
+            custom=HOURLY_LINE | {"spanNulls": True, "thresholdsStyle": {"mode": "line"}},
             thresholds={"mode": "absolute", "steps": [{"color": "green", "value": None}, {"color": "red", "value": 10_000}]},
-        ),
+        )
+        | {"interval": "1h"},
     ]
     if infinity_uid:
         panels.append(_upptime_panel(infinity_uid, top + 4))
@@ -595,7 +615,7 @@ DASHBOARD_ROWS = [
         ("Réponse prête p50", 16, 0, 4, 4),
         ("Réponse prête p95", 20, 0, 4, 4),
         ("Questions par heure", 0, 4, 12, 9),
-        ("Latence « réponse prête » (fenêtre 1 h)", 12, 4, 12, 9),
+        ("Latence « réponse prête » par heure", 12, 4, 12, 9),
         ("Codes HTTP ≥ 400", 0, 13, 24, 8),
     ]),
     ("Disponibilité", False, [

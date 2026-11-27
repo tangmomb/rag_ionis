@@ -43,9 +43,10 @@ class HealthchecksTests(unittest.TestCase):
     def test_monitored_timers_have_a_check_on_the_same_schedule(self) -> None:
         checks = {check.unit: check for check in healthchecks.CHECKS}
         # Synthetic jobs are installed separately and report failures via systemd.
-        # The minutely health and Upptime snapshots only feed the dashboard: Grafana's
+        # The health, Upptime and batch snapshots only feed the dashboard: Grafana's
         # "Logs : plus rien reçu" alert notices when they stop.
-        display_only = {"rag-ionis-container-health.timer", "rag-ionis-upptime-lastcheck.timer"}
+        display_only = {"rag-ionis-container-health.timer", "rag-ionis-upptime-lastcheck.timer",
+                        "rag-ionis-llm-batches.timer"}
         timers = sorted(timer for timer in SYSTEMD_DIR.glob("*.timer")
                         if not timer.name.startswith("rag-ionis-synthetic-") and timer.name not in display_only)
         self.assertTrue(timers)

@@ -51,6 +51,8 @@ HEALTH_SERVICES = (("postgres", "Postgres"), ("api", "API"), ("phoenix", "Phoeni
 BACKUP = '{app="rag-ionis", unit="rag-ionis-backup.service"}'
 BACKUP_FAILURE = '{app="rag-ionis", unit="rag-ionis-notify-failure@rag-ionis-backup.service.service"}'
 RESTORE = '{app="rag-ionis", unit="rag-ionis-monitor@restore.service"}'
+# One JSON line per finished simulator batch, from deploy/systemd/rag-ionis-llm-batches.py.
+LLM_BATCHES = '{app="rag-ionis", unit="rag-ionis-llm-batches.service"}'
 # One JSON line every 10 min from deploy/systemd/rag-ionis-upptime-lastcheck.py.
 UPPTIME_LASTCHECK = '{app="rag-ionis", unit="rag-ionis-upptime-lastcheck.service"}'
 
@@ -413,6 +415,44 @@ def _canary_comparison_panel(infinity_uid: str, title: str, group: str) -> dict:
     }
 
 
+def _batch_panels(uid: str, phase: str, label: str) -> list[dict]:
+    """Per day: requests sent and answers received, then send and receive time of day."""
+
+    def daily(field: str, aggregate: str) -> str:
+        return (
+            f'{aggregate}({LLM_BATCHES} | json | phase="{phase}" | unwrap {field} '
+            "| __error__=\"\" [$__interval]) by ()"
+        )
+
+    def target(expr: str, legend: str, ref: str) -> dict:
+        return {**_target(uid, expr, legend), "refId": ref}
+
+    counts = _timeseries(
+        f"{label} : questions demandées et reçues",
+        {"x": 0, "y": 0, "w": 12, "h": 7},
+        _loki(uid),
+        [
+            target(daily("requested", "sum_over_time"), "Demandées", "A"),
+            target(daily("received", "sum_over_time"), "Reçues", "B"),
+        ],
+        custom=HOURLY_LINE,
+        min=0,
+        decimals=0,
+    ) | {"interval": "1d"}
+    times = _timeseries(
+        f"{label} : heure d'envoi et de réception",
+        {"x": 12, "y": 0, "w": 12, "h": 7},
+        _loki(uid),
+        [
+            target(daily("sent_clock_s", "min_over_time"), "Envoi", "A"),
+            target(daily("received_clock_s", "max_over_time"), "Réception", "B"),
+        ],
+        unit="clocks",
+        custom=HOURLY_LINE,
+    ) | {"interval": "1d"}
+    return [counts, times]
+
+
 def _last_line_time(selector: str, match: str, window: str) -> str:
     """Timestamp (ms) of the last log line containing `match`, for a "x hours ago" stat."""
     return (
@@ -623,6 +663,24 @@ PANEL_DESCRIPTIONS = {
         "les sources. Pertinence : elle répond à la question. Bleu : dernier canari. Gris : celui de "
         "la semaine d'avant. Seuls les canaris complets (84 questions) sont comparés."
     ),
+    "Batch de nuit : questions demandées et reçues": (
+        "Un point par jour. Batch Mistral de 22 h 30 qui écrit les questions simulées du lendemain : "
+        "requêtes envoyées (demandées) et réponses réussies (reçues). Relevé toutes les 15 min par la "
+        "tâche rag-ionis-llm-batches à partir de l'API Mistral."
+    ),
+    "Batch de nuit : heure d'envoi et de réception": (
+        "Un point par jour : heure de soumission du batch de nuit à Mistral et heure à laquelle "
+        "Mistral l'a terminé (heure de Paris)."
+    ),
+    "Batch de jour : questions demandées et reçues": (
+        "Un point par jour. Batch Mistral de 12 h 30 qui écrit les relances des conversations "
+        "simulées : requêtes envoyées (demandées) et réponses réussies (reçues). Les relances sont "
+        "ensuite envoyées au RAG entre 16 h et 20 h."
+    ),
+    "Batch de jour : heure d'envoi et de réception": (
+        "Un point par jour : heure de soumission du batch de jour à Mistral et heure à laquelle "
+        "Mistral l'a terminé (heure de Paris). Le simulateur ne lit le résultat qu'à 16 h."
+    ),
     "Dernière sauvegarde réussie": (
         "Heure de la dernière ligne « Sauvegarde … terminée » écrite par la sauvegarde nocturne "
         "(Postgres et Phoenix vers S3 Scaleway, chaque nuit entre 0 h 30 et 0 h 45)."
@@ -701,6 +759,8 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _health_timeline(loki_uid, top + 4),
         _upptime_last_check(loki_uid),
         *_backup_panels(loki_uid),
+        *_batch_panels(loki_uid, "nuit", "Batch de nuit"),
+        *_batch_panels(loki_uid, "jour", "Batch de jour"),
         _timeseries(
             "Questions par heure",
             {"x": 0, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
@@ -827,6 +887,13 @@ DASHBOARD_ROWS = [
     ("Canari", False, [
         ("Recall : dernier canari et semaine précédente", 0, 0, 12, 8),
         ("LLM juge : dernier canari et semaine précédente", 12, 0, 12, 8),
+    ]),
+    # Grafana rows cannot nest: the night and day batches are the two lines of this row.
+    ("LLM batches", False, [
+        ("Batch de nuit : questions demandées et reçues", 0, 0, 12, 7),
+        ("Batch de nuit : heure d'envoi et de réception", 12, 0, 12, 7),
+        ("Batch de jour : questions demandées et reçues", 0, 7, 12, 7),
+        ("Batch de jour : heure d'envoi et de réception", 12, 7, 12, 7),
     ]),
     ("Qualité", True, [
         ("Recall du golden dataset (seuil 80 %)", 0, 0, 12, 8),

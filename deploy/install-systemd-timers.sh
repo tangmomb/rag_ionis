@@ -31,6 +31,8 @@ units=(
   rag-ionis-container-health.timer
   rag-ionis-upptime-lastcheck.service
   rag-ionis-upptime-lastcheck.timer
+  rag-ionis-llm-batches.service
+  rag-ionis-llm-batches.timer
 )
 timers=(
   rag-ionis-stats.timer
@@ -40,6 +42,7 @@ timers=(
   rag-ionis-restore.timer
   rag-ionis-container-health.timer
   rag-ionis-upptime-lastcheck.timer
+  rag-ionis-llm-batches.timer
 )
 backup_service=/etc/systemd/system/rag-ionis-backup.service
 if [[ -f "${backup_service}" ]]; then
@@ -64,7 +67,8 @@ install -d -m 0755 /var/lib/rag-ionis-updater /var/lib/rag-ionis-monitoring
 # Pings healthchecks.io : la clé reste dans /etc/rag-ionis/healthchecks.env, créé à
 # la main ; sans ce fichier, les pings sont seulement journalisés.
 for script in rag-ionis-email.py rag-ionis-notify-failure.sh rag-ionis-healthcheck.sh \
-  rag-ionis-container-health.py rag-ionis-upptime-lastcheck.py; do
+  rag-ionis-container-health.py rag-ionis-upptime-lastcheck.py \
+  rag-ionis-llm-batches.py; do
   install -m 0755 "${unit_source_dir}/${script}" "/usr/local/bin/${script}"
 done
 install -d -m 0700 /etc/rag-ionis

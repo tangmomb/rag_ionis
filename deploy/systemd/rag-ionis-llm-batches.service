@@ -1,0 +1,13 @@
+[Unit]
+Description=RAG IONIS finished Mistral batches of the simulator
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# Reads the Mistral key from /srv/rag_ionis/.env.production (root only) and the
+# batch jobs list (read only). One JSON line per finished batch; Alloy ships it
+# to Loki (Grafana row "LLM batches"). Display only: no failure e-mail.
+ExecStart=/usr/bin/python3 /usr/local/bin/rag-ionis-llm-batches.py
+TimeoutStartSec=120
+Nice=10

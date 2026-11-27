@@ -75,6 +75,8 @@ def history_from_rows(rows: list[tuple[Any, str, str, dict[str, Any]]]) -> dict[
                         "canary_full_dataset": metrics.get("canary_full_dataset") is True,
                         "canary_asked": metrics.get("canary_asked"),
                         "canary_judged": metrics.get("canary_judged"),
+                        "canary_video_recall": _number(metrics.get("canary_video_recall")),
+                        "canary_chunk_recall": _number(metrics.get("canary_chunk_recall")),
                     }
                 )
             if traffic is not None:
@@ -85,11 +87,52 @@ def history_from_rows(rows: list[tuple[Any, str, str, dict[str, Any]]]) -> dict[
         "recall": recall,
         "faithfulness": faithfulness,
         "traffic_faithfulness": traffic_faithfulness,
+        "canary_comparison": canary_comparison(faithfulness),
         "thresholds": {
             "recall": _threshold("GOLDEN_DATASET_MIN_RECALL", 0.80),
             "faithfulness": _threshold("QUALITY_MIN_FAITHFULNESS", 0.80),
         },
     }
+
+
+# A weekly canary runs every Saturday; the previous one is at least this old.
+PREVIOUS_CANARY_MIN_DAYS = 5
+CANARY_METRICS = {
+    "recall": (("canary_video_recall", "Recall vidéo"), ("canary_chunk_recall", "Recall chunks")),
+    "judge": (("canary_faithfulness", "Fidélité"), ("canary_relevance", "Pertinence")),
+}
+
+
+def canary_comparison(points: list[dict[str, Any]]) -> dict[str, Any]:
+    """Latest full weekly canary next to the one of the week before.
+
+    Only full-dataset runs count: a partial canary asks other questions, so its
+    scores are not comparable. Each metric becomes one row {metric, current,
+    previous}, ready for a grouped bar chart.
+    """
+    from datetime import datetime, timedelta
+
+    runs = [point for point in points if point.get("canary_full_dataset")]
+    current = runs[-1] if runs else None
+    previous = None
+    if current is not None:
+        limit = datetime.fromisoformat(current["at"]) - timedelta(days=PREVIOUS_CANARY_MIN_DAYS)
+        earlier = [point for point in runs[:-1] if datetime.fromisoformat(point["at"]) <= limit]
+        previous = earlier[-1] if earlier else None
+    result: dict[str, Any] = {
+        "current_at": current["at"] if current else None,
+        "previous_at": previous["at"] if previous else None,
+    }
+    for group, metrics in CANARY_METRICS.items():
+        result[group] = [
+            {
+                "metric": label,
+                "current": current.get(key) if current else None,
+                "previous": previous.get(key) if previous else None,
+            }
+            for key, label in metrics
+        ]
+    return result
 
 
 def load_history() -> dict[str, Any]:

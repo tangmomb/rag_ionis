@@ -108,5 +108,42 @@ class HistoryEndpointTest(unittest.TestCase):
         self.assertIn("error", response.json())
 
 
+
+class CanaryComparisonTest(unittest.TestCase):
+    @staticmethod
+    def canary(day: int, faithfulness: float, *, full: bool = True, recall: float | None = None) -> tuple:
+        metrics = {
+            "canary_faithfulness": faithfulness, "canary_relevance": 1.0, "canary_full_dataset": full,
+            "canary_video_recall": recall, "canary_chunk_recall": recall,
+        }
+        return (datetime(2026, 11, day, 3, tzinfo=timezone.utc), "quality", "ok", metrics)
+
+    def test_latest_full_canary_is_compared_with_the_one_a_week_before(self) -> None:
+        rows = [
+            self.canary(14, 0.90, recall=0.80),
+            self.canary(19, 0.50, full=False),  # partial run: other questions, ignored
+            self.canary(21, 0.98, recall=0.85),
+        ]
+
+        comparison = history.history_from_rows(rows)["canary_comparison"]
+
+        self.assertTrue(comparison["current_at"].startswith("2026-11-21"))
+        self.assertTrue(comparison["previous_at"].startswith("2026-11-14"))
+        self.assertEqual(comparison["judge"][0], {"metric": "Fidélité", "current": 0.98, "previous": 0.90})
+        self.assertEqual(comparison["recall"][0], {"metric": "Recall vidéo", "current": 0.85, "previous": 0.80})
+
+    def test_first_canary_has_no_previous_week(self) -> None:
+        comparison = history.history_from_rows([self.canary(21, 0.98)])["canary_comparison"]
+
+        self.assertIsNone(comparison["previous_at"])
+        self.assertEqual(comparison["judge"][0]["previous"], None)
+        self.assertEqual(comparison["recall"][0]["current"], None)  # recall not measured yet
+
+    def test_no_canary_gives_empty_rows(self) -> None:
+        comparison = history.history_from_rows([])["canary_comparison"]
+
+        self.assertIsNone(comparison["current_at"])
+        self.assertEqual([row["current"] for row in comparison["judge"]], [None, None])
+
 if __name__ == "__main__":
     unittest.main()

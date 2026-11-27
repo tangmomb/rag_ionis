@@ -365,6 +365,54 @@ def _upptime_last_check(uid: str) -> dict:
     }
 
 
+def _canary_comparison_panel(infinity_uid: str, title: str, group: str) -> dict:
+    """Grouped bars: latest weekly canary next to the previous week's (from /api/monitoring/history)."""
+    datasource = {"type": INFINITY_TYPE, "uid": infinity_uid}
+    return {
+        "type": "barchart",
+        "title": title,
+        "gridPos": {"x": 0, "y": 0, "w": 12, "h": 8},
+        "datasource": datasource,
+        "targets": [
+            {
+                "refId": "A",
+                "datasource": datasource,
+                "type": "json",
+                "source": "url",
+                "format": "table",
+                "parser": "backend",
+                "url": HISTORY_URL,
+                "url_options": {"method": "GET"},
+                "root_selector": f"canary_comparison.{group}",
+                "columns": [
+                    {"selector": "metric", "text": "Mesure", "type": "string"},
+                    {"selector": "previous", "text": "Canari de la semaine précédente", "type": "number"},
+                    {"selector": "current", "text": "Dernier canari", "type": "number"},
+                ],
+            }
+        ],
+        "fieldConfig": {
+            "defaults": {"unit": "percentunit", "min": 0, "max": 1, "decimals": 0, "noValue": "pas encore mesuré",
+                         "custom": {"fillOpacity": 85, "lineWidth": 0}},
+            "overrides": [
+                {"matcher": {"id": "byName", "options": "Canari de la semaine précédente"},
+                 "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "#8e8e8e"}}]},
+                {"matcher": {"id": "byName", "options": "Dernier canari"},
+                 "properties": [{"id": "color", "value": {"mode": "fixed", "fixedColor": "blue"}}]},
+            ],
+        },
+        "options": {
+            "xField": "Mesure",
+            "orientation": "vertical",
+            "showValue": "always",
+            "groupWidth": 0.6,
+            "barWidth": 0.9,
+            "legend": {"showLegend": True, "displayMode": "list", "placement": "bottom"},
+            "tooltip": {"mode": "multi"},
+        },
+    }
+
+
 def _last_line_time(selector: str, match: str, window: str) -> str:
     """Timestamp (ms) of the last log line containing `match`, for a "x hours ago" stat."""
     return (
@@ -564,6 +612,17 @@ PANEL_DESCRIPTIONS = {
         "rag-ionis-upptime-lastcheck du VPS. Upptime est programmé toutes les 5 min, mais sur le "
         "plan gratuit GitHub retarde ou saute ces lancements : en pratique quelques passages par jour."
     ),
+    "Recall : dernier canari et semaine précédente": (
+        "Canari du samedi (4 h) : les 84 questions du golden dataset passent par le RAG complet. "
+        "Recall = part des vidéos (et des extraits) attendus que la recherche a retrouvés, en moyenne "
+        "par question. Bleu : dernier canari. Gris : celui de la semaine d'avant. Mesuré depuis le "
+        "canari du 28/11 : la comparaison apparaît à partir du 5/12."
+    ),
+    "LLM juge : dernier canari et semaine précédente": (
+        "Notes du juge LLM sur les réponses du canari du samedi. Fidélité : la réponse s'appuie sur "
+        "les sources. Pertinence : elle répond à la question. Bleu : dernier canari. Gris : celui de "
+        "la semaine d'avant. Seuls les canaris complets (84 questions) sont comparés."
+    ),
     "Dernière sauvegarde réussie": (
         "Heure de la dernière ligne « Sauvegarde … terminée » écrite par la sauvegarde nocturne "
         "(Postgres et Phoenix vers S3 Scaleway, chaque nuit entre 0 h 30 et 0 h 45)."
@@ -678,6 +737,10 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
     if infinity_uid:
         panels.append(_upptime_panel(infinity_uid, top + 4))
         panels += [
+            _canary_comparison_panel(infinity_uid, "Recall : dernier canari et semaine précédente", "recall"),
+            _canary_comparison_panel(infinity_uid, "LLM juge : dernier canari et semaine précédente", "judge"),
+        ]
+        panels += [
             _quality_panel(
                 infinity_uid,
                 "Recall du golden dataset (seuil 80 %)",
@@ -760,6 +823,10 @@ DASHBOARD_ROWS = [
         ("Dernier test de restauration", 17, 0, 3, 4),
         ("Test de restauration (8 j)", 20, 0, 4, 4),
         ("Historique des sauvegardes et des tests", 0, 4, 24, 7),
+    ]),
+    ("Canari", False, [
+        ("Recall : dernier canari et semaine précédente", 0, 0, 12, 8),
+        ("LLM juge : dernier canari et semaine précédente", 12, 0, 12, 8),
     ]),
     ("Qualité", True, [
         ("Recall du golden dataset (seuil 80 %)", 0, 0, 12, 8),

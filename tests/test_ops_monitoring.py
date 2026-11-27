@@ -43,8 +43,11 @@ class HealthchecksTests(unittest.TestCase):
     def test_monitored_timers_have_a_check_on_the_same_schedule(self) -> None:
         checks = {check.unit: check for check in healthchecks.CHECKS}
         # Synthetic jobs are installed separately and report failures via systemd.
+        # The minutely health and Upptime snapshots only feed the dashboard: Grafana's
+        # "Logs : plus rien reçu" alert notices when they stop.
+        display_only = {"rag-ionis-container-health.timer", "rag-ionis-upptime-lastcheck.timer"}
         timers = sorted(timer for timer in SYSTEMD_DIR.glob("*.timer")
-                        if not timer.name.startswith("rag-ionis-synthetic-"))
+                        if not timer.name.startswith("rag-ionis-synthetic-") and timer.name not in display_only)
         self.assertTrue(timers)
         for timer in timers:
             text = timer.read_text(encoding="utf-8")
@@ -140,19 +143,30 @@ class GrafanaTests(unittest.TestCase):
         self.assertIn("rag_answer_ready_ms", rule["data"][0]["model"]["expr"])
         self.assertEqual(rule["data"][2]["model"]["conditions"][0]["evaluator"]["params"], [10_000])
 
-    def test_dashboard_skips_quality_panels_without_infinity(self) -> None:
-        with_quality = grafana.dashboard("loki-uid", "infinity-uid")
+    def test_dashboard_skips_infinity_panels_without_the_plugin(self) -> None:
+        def flat(dashboard: dict) -> list[dict]:
+            # Folded rows carry their panels inside them.
+            return [child for panel in dashboard["panels"] for child in [panel, *panel.get("panels", [])]]
+
+        with_infinity = flat(grafana.dashboard("loki-uid", "infinity-uid"))
         without = grafana.dashboard("loki-uid", None)
-        self.assertEqual(len(with_quality["panels"]) - len(without["panels"]), 2)
         self.assertNotIn(grafana.INFINITY_TYPE, json.dumps(without))
+        self.assertNotIn("Canari", {panel["title"] for panel in flat(without)})
         roots = {
-            target["root_selector"]
-            for panel in with_quality["panels"]
+            (target["url"].rsplit("/", 1)[-1], target["root_selector"])
+            for panel in with_infinity
             for target in panel.get("targets", [])
             if "root_selector" in target
         }
-        # Les deux séries renvoyées par /api/monitoring/history.
-        self.assertEqual(roots, {"recall", "faithfulness"})
+        self.assertEqual(roots, {
+            # Séries de /api/monitoring/history.
+            ("history", "recall"),
+            ("history", "faithfulness"),
+            ("history", "canary_comparison.recall"),
+            ("history", "canary_comparison.judge"),
+            # Résumé public d'Upptime.
+            ("summary.json", ""),
+        })
 
     def test_pick_datasources_prefers_the_stack_logs(self) -> None:
         loki, infinity = grafana.pick_datasources(

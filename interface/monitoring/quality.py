@@ -119,6 +119,10 @@ class CanarySummary:
     cost_usd: float = 0.0
     answer_ready_ms: list[float] = field(default_factory=list)
     full_dataset: bool = False
+    # Per-question recall of the raw retrieval against the golden dataset, as
+    # in interface.backend.golden_recall (macro average over measured cases).
+    video_recalls: list[float] = field(default_factory=list)
+    chunk_recalls: list[float] = field(default_factory=list)
 
 
 def env_float(name: str, default: float) -> float:
@@ -436,7 +440,27 @@ def delete_conversations(conversation_ids: Sequence[int]) -> None:
         connection.commit()
 
 
-def run_canary(questions: Sequence[str], *, delay_seconds: float) -> CanarySummary:
+def record_canary_recall(summary: CanarySummary, case: Any, retrieved: Iterable[Mapping[str, Any]]) -> None:
+    """Add one answer's video and chunk recall, measured on the raw retrieval."""
+    from interface.backend.golden_recall import recall, youtube_video_id
+
+    retrieved = list(retrieved)
+    matched, expected = recall(
+        case.youtube_video_ids,
+        filter(None, (youtube_video_id(source.get("video_url")) for source in retrieved)),
+    )
+    if expected:
+        summary.video_recalls.append(matched / expected)
+    matched, expected = recall(case.relevant_chunk_ids, (source.get("chunk_id") for source in retrieved))
+    if expected:
+        summary.chunk_recalls.append(matched / expected)
+
+
+def run_canary(
+    questions: Sequence[str], *, delay_seconds: float, golden: Mapping[str, Any] | None = None,
+) -> CanarySummary:
+    """Ask each question through the full pipeline. `golden` maps a question to
+    its golden case, to also measure recall on the retrieval of that answer."""
     from interface.backend.api import run_rag
     from interface.backend.llm_providers import track_llm_costs
     from interface.backend.schemas import RagRequest
@@ -465,6 +489,9 @@ def run_canary(questions: Sequence[str], *, delay_seconds: float) -> CanarySumma
             ready_ms = response.retrieval.get("rag_answer_ready_ms")
             if isinstance(ready_ms, (int, float)):
                 summary.answer_ready_ms.append(float(ready_ms))
+            case = (golden or {}).get(question)
+            if case is not None:
+                record_canary_recall(summary, case, response.retrieval.get("retrieved_sources") or [])
     finally:
         delete_conversations(conversation_ids)
     return summary
@@ -595,6 +622,7 @@ def build_report(
             f"Canari : {canary.asked - len(canary.failures)}/{canary.asked} réponses, "
             f"fidélité {_format_score(canary_faithfulness)}, "
             f"pertinence {_format_score(mean(canary_judge.relevance))}, "
+            f"recall vidéo {_format_score(mean(canary.video_recalls))}, "
             f"{canary_judge.judged}/{canary.asked} notées, "
             f"p50 {_format_ms(percentile(canary.answer_ready_ms, 50))}, "
             f"{canary.cost_usd:.3f} $"
@@ -641,11 +669,13 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         if canary_project == TRAFFIC_PROJECT:
             raise SystemExit("Le canari doit tracer dans un projet Phoenix distinct de la prod.")
         configure_telemetry()
-        questions = [case.question for case in load_golden_cases(os.environ["GOLDEN_DATASET_URL"])]
+        cases = load_golden_cases(os.environ["GOLDEN_DATASET_URL"])
+        questions = [case.question for case in cases]
         selected = questions if weekly_canary else select_canary_questions(questions, args.canary_count, canary_day)
         canary = run_canary(
             selected,
             delay_seconds=args.canary_delay_seconds,
+            golden={case.question: case for case in cases},
         )
         canary.full_dataset = len(selected) == len(questions)
         # Flush the canary spans so the judge can read them back from Phoenix.
@@ -777,6 +807,9 @@ def report_metrics(
                 "canary_judge_errors": canary_judge.errors,
                 "canary_answer_ready_p50_ms": percentile(canary.answer_ready_ms, 50),
                 "canary_cost_usd": round(canary.cost_usd, 6),
+                "canary_video_recall": mean(canary.video_recalls),
+                "canary_chunk_recall": mean(canary.chunk_recalls),
+                "canary_recall_measured": len(canary.video_recalls),
             }
         )
     return metrics

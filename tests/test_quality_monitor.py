@@ -453,7 +453,10 @@ class DailyScheduleTest(unittest.TestCase):
             self.assertEqual(result["metrics"]["traffic_judged"], 12)
             self.assertEqual("rag-ionis-canary" in judge.call_args.args[1], expected)
             if expected:
-                run_canary.assert_called_once_with(questions, delay_seconds=quality.DEFAULT_CANARY_DELAY_SECONDS)
+                run_canary.assert_called_once()
+                self.assertEqual(run_canary.call_args.args, (questions,))
+                self.assertEqual(run_canary.call_args.kwargs["delay_seconds"], quality.DEFAULT_CANARY_DELAY_SECONDS)
+                self.assertEqual(set(run_canary.call_args.kwargs["golden"]), set(questions))
                 self.assertTrue(result["metrics"]["canary_full_dataset"])
                 self.assertEqual(result["metrics"]["canary_judged"], 84)
             else:
@@ -461,6 +464,29 @@ class DailyScheduleTest(unittest.TestCase):
                 run_canary.assert_not_called()
                 self.assertNotIn("canary_asked", result["metrics"])
 
+
+
+class CanaryRecallTest(unittest.TestCase):
+    def test_recall_is_measured_on_the_raw_retrieval_like_the_golden_gate(self) -> None:
+        case = SimpleNamespace(youtube_video_ids=frozenset({"aaa", "bbb"}), relevant_chunk_ids=frozenset({7}))
+        summary = quality.CanarySummary()
+
+        quality.record_canary_recall(summary, case, [
+            {"video_url": "https://www.youtube.com/watch?v=aaa", "chunk_id": 7},
+            {"video_url": "https://youtu.be/zzz", "chunk_id": 9},
+            {"video_url": None, "chunk_id": None},
+        ])
+
+        self.assertEqual(summary.video_recalls, [0.5])
+        self.assertEqual(summary.chunk_recalls, [1.0])
+
+    def test_cases_without_expectations_are_not_measured(self) -> None:
+        case = SimpleNamespace(youtube_video_ids=frozenset(), relevant_chunk_ids=frozenset())
+        summary = quality.CanarySummary()
+
+        quality.record_canary_recall(summary, case, [{"video_url": "https://youtu.be/aaa", "chunk_id": 1}])
+
+        self.assertEqual((summary.video_recalls, summary.chunk_recalls), ([], []))
 
 if __name__ == "__main__":
     unittest.main()

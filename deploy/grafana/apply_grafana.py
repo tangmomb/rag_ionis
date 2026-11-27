@@ -209,7 +209,7 @@ INFOS_HEIGHT = 9
 
 
 def _stat(
-    uid: str, title: str, expr: str, x: int, w: int = 5, unit: str = "short", red_above: float | None = None,
+    uid: str, title: str, expr: str, x: int, w: int = 4, unit: str = "short", red_above: float | None = None,
 ) -> dict:
     steps = [{"color": "green", "value": None}]
     if red_above is not None:
@@ -301,6 +301,11 @@ PANEL_DESCRIPTIONS = {
         "Compte les lignes de log de l'API dont le champ status vaut 429 : question refusée par la "
         "limite par IP ou par le budget journalier. Rouge au-delà de 20."
     ),
+    "Réponse prête p50": (
+        "Sur les lignes « rag_answered », lit le champ rag_answer_ready_ms et garde la médiane : "
+        "la moitié des questions ont eu leur réponse prête en moins de ce temps. "
+        "Rouge au-delà de 10 s."
+    ),
     "Réponse prête p95": (
         "Sur les lignes « rag_answered », lit le champ rag_answer_ready_ms et garde le 95e "
         "percentile : 95 % des questions ont eu leur réponse prête en moins de ce temps. "
@@ -347,10 +352,11 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
             "options": {"mode": "markdown", "content": INFOS_MARKDOWN},
         },
         _stat(loki_uid, "Questions répondues", f"sum(count_over_time({answered} [$__range]))", 0),
-        _stat(loki_uid, "Questions en échec", f'sum(count_over_time({API} | rag_event="rag_failed" [$__range]))', 5, red_above=1),
-        _stat(loki_uid, "Réponses 5xx", f"sum(count_over_time({API} | status >= 500 [$__range]))", 10, red_above=1),
-        _stat(loki_uid, "Refusées (429)", f"sum(count_over_time({API} | status = 429 [$__range]))", 15, red_above=20),
-        _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 20, w=4, unit="ms", red_above=10_000),
+        _stat(loki_uid, "Questions en échec", f'sum(count_over_time({API} | rag_event="rag_failed" [$__range]))', 4, red_above=1),
+        _stat(loki_uid, "Réponses 5xx", f"sum(count_over_time({API} | status >= 500 [$__range]))", 8, red_above=1),
+        _stat(loki_uid, "Refusées (429)", f"sum(count_over_time({API} | status = 429 [$__range]))", 12, red_above=20),
+        _stat(loki_uid, "Réponse prête p50", f"quantile_over_time(0.5, {ready} [$__range]) by ()", 16, unit="ms", red_above=10_000),
+        _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 20, unit="ms", red_above=10_000),
         _timeseries(
             "Questions par heure",
             {"x": 0, "y": top + 4, "w": 12, "h": 9},

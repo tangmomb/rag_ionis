@@ -220,6 +220,9 @@ def _target(uid: str, expr: str, legend: str = "", instant: bool = False) -> dic
 
 # The Infos panel spans the full width above every other panel.
 INFOS_HEIGHT = 9
+# Container health and Upptime share the row under the stats.
+HEALTH_ROW_HEIGHT = 6
+UPPTIME_SUMMARY_URL = "https://raw.githubusercontent.com/tangmomb/status/master/history/summary.json"
 
 
 def _stat(
@@ -258,7 +261,7 @@ def _health_timeline(uid: str, y: int) -> dict:
     return {
         "type": "state-timeline",
         "title": "Santé des conteneurs",
-        "gridPos": {"x": 0, "y": y, "w": 24, "h": 5},
+        "gridPos": {"x": 0, "y": y, "w": 12, "h": HEALTH_ROW_HEIGHT},
         "datasource": _loki(uid),
         "interval": "1m",
         "targets": targets,
@@ -274,6 +277,65 @@ def _health_timeline(uid: str, y: int) -> dict:
             "overrides": [],
         },
         "options": {"showValue": "never", "mergeValues": True, "rowHeight": 0.8, "legend": {"showLegend": False}},
+    }
+
+
+def _upptime_panel(infinity_uid: str, y: int) -> dict:
+    """Upptime's own summary (public status repo), refreshed by its GitHub Actions."""
+    datasource = {"type": INFINITY_TYPE, "uid": infinity_uid}
+    columns = [
+        ("name", "Service", "string"),
+        ("status", "État", "string"),
+        ("uptimeDay", "Dispo 24 h", "string"),
+        ("uptimeWeek", "Dispo 7 j", "string"),
+        ("uptimeMonth", "Dispo 30 j", "string"),
+        ("timeDay", "Réponse 24 h", "number"),
+    ]
+    return {
+        "type": "table",
+        "title": "Upptime : accès depuis l'extérieur",
+        "gridPos": {"x": 12, "y": y, "w": 12, "h": HEALTH_ROW_HEIGHT},
+        "datasource": datasource,
+        "targets": [
+            {
+                "refId": "A",
+                "datasource": datasource,
+                "type": "json",
+                "source": "url",
+                "format": "table",
+                "parser": "backend",
+                "url": UPPTIME_SUMMARY_URL,
+                "url_options": {"method": "GET"},
+                "root_selector": "",
+                "columns": [{"selector": s, "text": text, "type": kind} for s, text, kind in columns],
+            }
+        ],
+        "fieldConfig": {
+            "defaults": {"custom": {"align": "left"}},
+            "overrides": [
+                {
+                    "matcher": {"id": "byName", "options": "État"},
+                    "properties": [
+                        {"id": "custom.cellOptions", "value": {"type": "color-background"}},
+                        {
+                            "id": "mappings",
+                            "value": [
+                                {
+                                    "type": "value",
+                                    "options": {
+                                        "up": {"text": "en ligne", "color": "green"},
+                                        "degraded": {"text": "lent", "color": "orange"},
+                                        "down": {"text": "en panne", "color": "red"},
+                                    },
+                                }
+                            ],
+                        },
+                    ],
+                },
+                {"matcher": {"id": "byName", "options": "Réponse 24 h"}, "properties": [{"id": "unit", "value": "ms"}]},
+            ],
+        },
+        "options": {"showHeader": True, "cellHeight": "sm"},
     }
 
 
@@ -306,7 +368,7 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
     }
     return _timeseries(
         title,
-        {"x": x, "y": INFOS_HEIGHT + 18, "w": 12, "h": 8},
+        {"x": x, "y": INFOS_HEIGHT + 13 + HEALTH_ROW_HEIGHT, "w": 12, "h": 8},
         datasource,
         [target],
         unit="percentunit",
@@ -366,6 +428,11 @@ PANEL_DESCRIPTIONS = {
         "postgres_ok, api_ok, phoenix_ok). Vert : healthy. Rouge : check en échec, conteneur arrêté "
         "ou en démarrage. Vide : aucune ligne reçue."
     ),
+    "Upptime : accès depuis l'extérieur": (
+        "Ne vient pas des logs : lit le résumé publié par Upptime (history/summary.json du dépôt "
+        "public tangmomb/status). Upptime teste le site, /health et Beszel depuis GitHub Actions "
+        "toutes les 5 min. Disponibilité sur 24 h, 7 et 30 jours, temps de réponse moyen sur 24 h."
+    ),
     "Questions par heure": (
         "Nombre de lignes « rag_answered » et « rag_failed » de l'API, heure par heure."
     ),
@@ -415,14 +482,14 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _health_timeline(loki_uid, top + 4),
         _timeseries(
             "Questions par heure",
-            {"x": 0, "y": top + 9, "w": 12, "h": 9},
+            {"x": 0, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
             loki,
             [_target(loki_uid, f'sum by (rag_event) (count_over_time({API} | rag_event=~"rag_answered|rag_failed" [1h]))', "{{rag_event}}")],
             custom={"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}},
         ),
         _timeseries(
             "Latence « réponse prête » (fenêtre 1 h)",
-            {"x": 12, "y": top + 9, "w": 12, "h": 9},
+            {"x": 12, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
             loki,
             [
                 _target(loki_uid, f"quantile_over_time(0.5, {ready} [1h]) by ()", "p50"),
@@ -434,6 +501,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         ),
     ]
     if infinity_uid:
+        panels.append(_upptime_panel(infinity_uid, top + 4))
         panels += [
             _quality_panel(
                 infinity_uid,
@@ -453,7 +521,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
     panels += [
         _timeseries(
             "Codes HTTP ≥ 400",
-            {"x": 0, "y": top + 26, "w": 12, "h": 8},
+            {"x": 0, "y": top + 21 + HEALTH_ROW_HEIGHT, "w": 12, "h": 8},
             loki,
             [_target(loki_uid, f"sum by (status) (count_over_time({API} | status >= 400 [$__interval]))", "{{status}}")],
             custom={"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}},
@@ -461,7 +529,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         {
             "type": "logs",
             "title": "Erreurs récentes (API et tâches)",
-            "gridPos": {"x": 12, "y": top + 26, "w": 12, "h": 8},
+            "gridPos": {"x": 12, "y": top + 21 + HEALTH_ROW_HEIGHT, "w": 12, "h": 8},
             "datasource": loki,
             "targets": [
                 _target(

@@ -1,0 +1,14 @@
+[Unit]
+Description=RAG IONIS container health snapshot
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+# One JSON line per run in the journal; Alloy ships it to Loki
+# (Grafana panel "Santé des conteneurs" and its alert). No OnFailure or
+# healthchecks.io ping: it runs every minute, and the Grafana alert
+# "Logs : plus rien reçu" already notices when systemd logs stop.
+ExecStart=/usr/bin/python3 /usr/local/bin/rag-ionis-container-health.py
+TimeoutStartSec=60
+Nice=10

@@ -44,6 +44,9 @@ HISTORY_URL = os.getenv("RAG_IONIS_HISTORY_URL", "https://ionis.tanguym.fr/api/m
 RUNBOOK_URL = "https://github.com/tangmomb/rag_ionis/blob/master/docs/exploitation.md"
 
 API = '{app="rag-ionis", service="api"}'
+# One JSON line a minute from deploy/systemd/rag-ionis-container-health.py.
+HEALTH = '{app="rag-ionis", unit="rag-ionis-container-health.service"}'
+HEALTH_SERVICES = (("postgres", "Postgres"), ("api", "API"), ("phoenix", "Phoenix"))
 
 # --------------------------------------------------------------------------- alertes
 
@@ -167,6 +170,17 @@ def alert_rules() -> list[dict[str, Any]]:
             "(docker ps, profil observability), soit les tâches ne tournent plus (healthchecks). "
             "Runbook : « Logs absents de Grafana ».",
         ),
+        _rule(
+            "rag-ionis-container-unhealthy",
+            "Docker : conteneur en mauvaise santé",
+            f"sum(count_over_time({HEALTH} | json | unhealthy > 0 [10m]))",
+            window_seconds=600,
+            evaluator="gt",
+            threshold=4,
+            summary="Postgres, l'API ou Phoenix en échec de healthcheck au moins 5 min sur les 10 dernières.",
+            runbook=f"Grafana Explore : {HEALTH} | json | unhealthy > 0 donne le conteneur et la sortie "
+            "du check (champ <service>_output). Sur le VPS : docker ps, puis docker logs du conteneur.",
+        ),
     ]
 
 
@@ -228,6 +242,41 @@ def _stat(
     }
 
 
+def _health_timeline(uid: str, y: int) -> dict:
+    """One band per container: green when Docker reports it healthy, red otherwise."""
+    targets = [
+        {
+            **_target(
+                uid,
+                f'max_over_time({HEALTH} | json ok="{service}_ok" | __error__="" | unwrap ok [$__interval]) by ()',
+                label,
+            ),
+            "refId": chr(ord("A") + index),
+        }
+        for index, (service, label) in enumerate(HEALTH_SERVICES)
+    ]
+    return {
+        "type": "state-timeline",
+        "title": "Santé des conteneurs",
+        "gridPos": {"x": 0, "y": y, "w": 24, "h": 5},
+        "datasource": _loki(uid),
+        "interval": "1m",
+        "targets": targets,
+        "fieldConfig": {
+            "defaults": {
+                "color": {"mode": "thresholds"},
+                "thresholds": {"mode": "absolute", "steps": [{"color": "red", "value": None}, {"color": "green", "value": 1}]},
+                "mappings": [
+                    {"type": "value", "options": {"1": {"text": "healthy", "color": "green"}, "0": {"text": "en échec", "color": "red"}}},
+                ],
+                "custom": {"fillOpacity": 80, "lineWidth": 0},
+            },
+            "overrides": [],
+        },
+        "options": {"showValue": "never", "mergeValues": True, "rowHeight": 0.8, "legend": {"showLegend": False}},
+    }
+
+
 def _timeseries(title: str, grid: dict, datasource: dict, targets: list, unit: str = "short", **defaults) -> dict:
     return {
         "type": "timeseries",
@@ -257,7 +306,7 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
     }
     return _timeseries(
         title,
-        {"x": x, "y": INFOS_HEIGHT + 13, "w": 12, "h": 8},
+        {"x": x, "y": INFOS_HEIGHT + 18, "w": 12, "h": 8},
         datasource,
         [target],
         unit="percentunit",
@@ -273,7 +322,7 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
 INFOS_MARKDOWN = f"""\
 | En continu | Chaque jour (timers systemd) | Chaque semaine et chaque mois | Alertes, toutes par e-mail |
 |---|---|---|---|
-| **Docker** : santé de Postgres, de l'API et de Phoenix toutes les 60 s<br>**Beszel** : CPU, RAM, disque, conteneurs<br>**Upptime** : site, `/health` et Beszel toutes les 5 min<br>**Grafana** : alertes évaluées toutes les 5 min | **0 h 30–0 h 45** : sauvegarde Postgres et Phoenix vers S3<br>**4 h** : rapport qualité (canari complet le samedi)<br>**8 h–12 h** : conversations simulées, premières questions<br>**12 h 30** : lot de relances (Mistral Batch)<br>**16 h–20 h** : relances envoyées<br>**21 h** : statistiques, si nécessaire<br>**22 h 30** : questions simulées du lendemain | **Lundi 1 h 15** : test de restauration<br>**Dimanche 21 h 30** : mise à jour des vidéos<br>**1er et 15 du mois, 2 h** : recall sur le golden dataset | **Grafana** : 3 réponses 5xx en 15 min, 2 `rag_failed` en 30 min, p95 > 10 s sur 3 h, plus de 20 refus 429 en 1 h, aucun log systemd depuis 26 h<br>**VPS** : une tâche systemd échoue (avec la fin de son journal)<br>**Healthchecks.io** : une des 6 tâches surveillées absente ou en retard<br>**Upptime** : site lent ou inaccessible<br>**Beszel** : VPS injoignable ou saturé |
+| **Docker** : santé de Postgres, de l'API et de Phoenix toutes les 60 s, relevée chaque minute dans les logs<br>**Beszel** : CPU, RAM, disque, conteneurs<br>**Upptime** : site, `/health` et Beszel toutes les 5 min<br>**Grafana** : alertes évaluées toutes les 5 min | **0 h 30–0 h 45** : sauvegarde Postgres et Phoenix vers S3<br>**4 h** : rapport qualité (canari complet le samedi)<br>**8 h–12 h** : conversations simulées, premières questions<br>**12 h 30** : lot de relances (Mistral Batch)<br>**16 h–20 h** : relances envoyées<br>**21 h** : statistiques, si nécessaire<br>**22 h 30** : questions simulées du lendemain | **Lundi 1 h 15** : test de restauration<br>**Dimanche 21 h 30** : mise à jour des vidéos<br>**1er et 15 du mois, 2 h** : recall sur le golden dataset | **Grafana** : 3 réponses 5xx en 15 min, 2 `rag_failed` en 30 min, p95 > 10 s sur 3 h, plus de 20 refus 429 en 1 h, aucun log systemd depuis 26 h, un conteneur en échec 5 min sur 10<br>**VPS** : une tâche systemd échoue (avec la fin de son journal)<br>**Healthchecks.io** : une des 6 tâches surveillées absente ou en retard<br>**Upptime** : site lent ou inaccessible<br>**Beszel** : VPS injoignable ou saturé |
 
 Heures de Paris. Détails : [FAQ](https://ionis.tanguym.fr/faq#maintenance-disponibilite) · [runbook]({RUNBOOK_URL}) · \
 [statut Upptime](https://tangmomb.github.io/status/) · [Beszel](https://monitor.tanguym.fr) · \
@@ -310,6 +359,12 @@ PANEL_DESCRIPTIONS = {
         "Sur les lignes « rag_answered », lit le champ rag_answer_ready_ms et garde le 95e "
         "percentile : 95 % des questions ont eu leur réponse prête en moins de ce temps. "
         "Rouge au-delà de 10 s."
+    ),
+    "Santé des conteneurs": (
+        "Une bande par conteneur. Chaque minute, la tâche rag-ionis-container-health relève l'état "
+        "que Docker a mesuré avec son healthcheck et l'écrit dans une ligne de log JSON (champs "
+        "postgres_ok, api_ok, phoenix_ok). Vert : healthy. Rouge : check en échec, conteneur arrêté "
+        "ou en démarrage. Vide : aucune ligne reçue."
     ),
     "Questions par heure": (
         "Nombre de lignes « rag_answered » et « rag_failed » de l'API, heure par heure."
@@ -357,16 +412,17 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _stat(loki_uid, "Refusées (429)", f"sum(count_over_time({API} | status = 429 [$__range]))", 12, red_above=20),
         _stat(loki_uid, "Réponse prête p50", f"quantile_over_time(0.5, {ready} [$__range]) by ()", 16, unit="ms", red_above=10_000),
         _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 20, unit="ms", red_above=10_000),
+        _health_timeline(loki_uid, top + 4),
         _timeseries(
             "Questions par heure",
-            {"x": 0, "y": top + 4, "w": 12, "h": 9},
+            {"x": 0, "y": top + 9, "w": 12, "h": 9},
             loki,
             [_target(loki_uid, f'sum by (rag_event) (count_over_time({API} | rag_event=~"rag_answered|rag_failed" [1h]))', "{{rag_event}}")],
             custom={"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}},
         ),
         _timeseries(
             "Latence « réponse prête » (fenêtre 1 h)",
-            {"x": 12, "y": top + 4, "w": 12, "h": 9},
+            {"x": 12, "y": top + 9, "w": 12, "h": 9},
             loki,
             [
                 _target(loki_uid, f"quantile_over_time(0.5, {ready} [1h]) by ()", "p50"),
@@ -397,7 +453,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
     panels += [
         _timeseries(
             "Codes HTTP ≥ 400",
-            {"x": 0, "y": top + 21, "w": 12, "h": 8},
+            {"x": 0, "y": top + 26, "w": 12, "h": 8},
             loki,
             [_target(loki_uid, f"sum by (status) (count_over_time({API} | status >= 400 [$__interval]))", "{{status}}")],
             custom={"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}},
@@ -405,7 +461,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         {
             "type": "logs",
             "title": "Erreurs récentes (API et tâches)",
-            "gridPos": {"x": 12, "y": top + 21, "w": 12, "h": 8},
+            "gridPos": {"x": 12, "y": top + 26, "w": 12, "h": 8},
             "datasource": loki,
             "targets": [
                 _target(

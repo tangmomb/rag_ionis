@@ -1,0 +1,10 @@
+[Unit]
+Description=Record RAG IONIS container health every minute
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+Unit=rag-ionis-container-health.service
+
+[Install]
+WantedBy=timers.target

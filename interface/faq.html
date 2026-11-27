@@ -2413,15 +2413,22 @@
                       </tr>
                       <tr>
                         <th scope="row">Contrôles locaux des conteneurs</th>
-                        <td>Docker</td>
-                        <td>Docker, toutes les minutes (toutes les 5 s au démarrage)</td>
+                        <td>Docker, puis Grafana Cloud (Loki)</td>
+                        <td>
+                          Docker, toutes les minutes (toutes les 5 s au démarrage).
+                          Un timer systemd relève l’état chaque minute dans les
+                          journaux
+                        </td>
                         <td>
                           PostgreSQL refuse les connexions
                           (<code>pg_isready</code>), le <code>/health</code> de
                           l’API échoue en local ou Phoenix ne répond pas sur
                           <code>/healthz</code>
                         </td>
-                        <td>État consultable dans Docker</td>
+                        <td>
+                          Historique dans Grafana et e-mail via Grafana si un
+                          conteneur est en échec au moins 5 min sur 10
+                        </td>
                       </tr>
                     </tbody>
                   </table>

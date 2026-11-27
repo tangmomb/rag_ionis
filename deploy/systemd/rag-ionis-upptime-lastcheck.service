@@ -1,0 +1,12 @@
+[Unit]
+Description=RAG IONIS Upptime last check time
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# One JSON line in the journal; Alloy ships it to Loki (Grafana panel
+# "Dernier check Upptime"). Display only: no failure e-mail or healthcheck.
+ExecStart=/usr/bin/python3 /usr/local/bin/rag-ionis-upptime-lastcheck.py
+TimeoutStartSec=60
+Nice=10

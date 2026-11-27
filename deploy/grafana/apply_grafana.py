@@ -47,6 +47,8 @@ API = '{app="rag-ionis", service="api"}'
 # One JSON line a minute from deploy/systemd/rag-ionis-container-health.py.
 HEALTH = '{app="rag-ionis", unit="rag-ionis-container-health.service"}'
 HEALTH_SERVICES = (("postgres", "Postgres"), ("api", "API"), ("phoenix", "Phoenix"))
+# One JSON line every 10 min from deploy/systemd/rag-ionis-upptime-lastcheck.py.
+UPPTIME_LASTCHECK = '{app="rag-ionis", unit="rag-ionis-upptime-lastcheck.service"}'
 
 # --------------------------------------------------------------------------- alertes
 
@@ -339,6 +341,26 @@ def _upptime_panel(infinity_uid: str, y: int) -> dict:
     }
 
 
+def _upptime_last_check(uid: str) -> dict:
+    """Start time of the last Upptime run, shown as "x hours ago"."""
+    expr = (
+        f'max_over_time({UPPTIME_LASTCHECK} | json t="last_run_epoch" | __error__="" '
+        "| unwrap t [1h]) by () * 1000"
+    )
+    return {
+        "type": "stat",
+        "title": "Dernier check Upptime",
+        "gridPos": {"x": 21, "y": 0, "w": 3, "h": HEALTH_ROW_HEIGHT},
+        "datasource": _loki(uid),
+        "targets": [_target(uid, expr, instant=True)],
+        "fieldConfig": {
+            "defaults": {"unit": "dateTimeFromNow", "noValue": "inconnu", "color": {"mode": "fixed", "fixedColor": "text"}},
+            "overrides": [],
+        },
+        "options": {"reduceOptions": {"calcs": ["lastNotNull"]}, "colorMode": "value", "graphMode": "none", "textMode": "value"},
+    }
+
+
 def _timeseries(title: str, grid: dict, datasource: dict, targets: list, unit: str = "short", **defaults) -> dict:
     return {
         "type": "timeseries",
@@ -384,7 +406,7 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
 INFOS_MARKDOWN = f"""\
 | En continu | Chaque jour (timers systemd) | Chaque semaine et chaque mois | Alertes, toutes par e-mail |
 |---|---|---|---|
-| **Docker** : santé de Postgres, de l'API et de Phoenix toutes les 60 s, relevée chaque minute dans les logs<br>**Beszel** : CPU, RAM, disque, conteneurs<br>**Upptime** : site, `/health` et Beszel toutes les 5 min<br>**Grafana** : alertes évaluées toutes les 5 min | **0 h 30–0 h 45** : sauvegarde Postgres et Phoenix vers S3<br>**4 h** : rapport qualité (canari complet le samedi)<br>**8 h–12 h** : conversations simulées, premières questions<br>**12 h 30** : lot de relances (Mistral Batch)<br>**16 h–20 h** : relances envoyées<br>**21 h** : statistiques, si nécessaire<br>**22 h 30** : questions simulées du lendemain | **Lundi 1 h 15** : test de restauration<br>**Dimanche 21 h 30** : mise à jour des vidéos<br>**1er et 15 du mois, 2 h** : recall sur le golden dataset | **Grafana** : 3 réponses 5xx en 15 min, 2 `rag_failed` en 30 min, p95 > 10 s sur 3 h, plus de 20 refus 429 en 1 h, aucun log systemd depuis 26 h, un conteneur en échec 5 min sur 10<br>**VPS** : une tâche systemd échoue (avec la fin de son journal)<br>**Healthchecks.io** : une des 6 tâches surveillées absente ou en retard<br>**Upptime** : site lent ou inaccessible<br>**Beszel** : VPS injoignable ou saturé |
+| **Docker** : santé de Postgres, de l'API et de Phoenix toutes les 60 s, relevée chaque minute dans les logs<br>**Beszel** : CPU, RAM, disque, conteneurs<br>**Upptime** : site, `/health` et Beszel, programmé toutes les 5 min mais en pratique quelques fois par jour<br>**Grafana** : alertes évaluées toutes les 5 min | **0 h 30–0 h 45** : sauvegarde Postgres et Phoenix vers S3<br>**4 h** : rapport qualité (canari complet le samedi)<br>**8 h–12 h** : conversations simulées, premières questions<br>**12 h 30** : lot de relances (Mistral Batch)<br>**16 h–20 h** : relances envoyées<br>**21 h** : statistiques, si nécessaire<br>**22 h 30** : questions simulées du lendemain | **Lundi 1 h 15** : test de restauration<br>**Dimanche 21 h 30** : mise à jour des vidéos<br>**1er et 15 du mois, 2 h** : recall sur le golden dataset | **Grafana** : 3 réponses 5xx en 15 min, 2 `rag_failed` en 30 min, p95 > 10 s sur 3 h, plus de 20 refus 429 en 1 h, aucun log systemd depuis 26 h, un conteneur en échec 5 min sur 10<br>**VPS** : une tâche systemd échoue (avec la fin de son journal)<br>**Healthchecks.io** : une des 6 tâches surveillées absente ou en retard<br>**Upptime** : site lent ou inaccessible<br>**Beszel** : VPS injoignable ou saturé |
 
 Heures de Paris. Détails : [FAQ](https://ionis.tanguym.fr/faq#maintenance-disponibilite) · [runbook]({RUNBOOK_URL}) · \
 [statut Upptime](https://tangmomb.github.io/status/) · [Beszel](https://monitor.tanguym.fr) · \
@@ -433,6 +455,11 @@ PANEL_DESCRIPTIONS = {
         "public tangmomb/status). Upptime teste le site, /health et Beszel depuis GitHub Actions "
         "toutes les 5 min. Disponibilité sur 24 h, 7 et 30 jours, temps de réponse moyen sur 24 h."
     ),
+    "Dernier check Upptime": (
+        "Heure du dernier passage d'Upptime, lue toutes les 10 min sur l'API GitHub par la tâche "
+        "rag-ionis-upptime-lastcheck du VPS. Upptime est programmé toutes les 5 min, mais sur le "
+        "plan gratuit GitHub retarde ou saute ces lancements : en pratique quelques passages par jour."
+    ),
     "Questions par heure": (
         "Nombre de lignes « rag_answered » et « rag_failed » de l'API, heure par heure."
     ),
@@ -480,6 +507,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _stat(loki_uid, "Réponse prête p50", f"quantile_over_time(0.5, {ready} [$__range]) by ()", 16, unit="ms", red_above=10_000),
         _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 20, unit="ms", red_above=10_000),
         _health_timeline(loki_uid, top + 4),
+        _upptime_last_check(loki_uid),
         _timeseries(
             "Questions par heure",
             {"x": 0, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
@@ -572,7 +600,8 @@ DASHBOARD_ROWS = [
     ]),
     ("Disponibilité", False, [
         ("Santé des conteneurs", 0, 0, 12, HEALTH_ROW_HEIGHT),
-        ("Upptime : accès depuis l'extérieur", 12, 0, 12, HEALTH_ROW_HEIGHT),
+        ("Upptime : accès depuis l'extérieur", 12, 0, 9, HEALTH_ROW_HEIGHT),
+        ("Dernier check Upptime", 21, 0, 3, HEALTH_ROW_HEIGHT),
         ("Erreurs récentes (API et tâches)", 0, HEALTH_ROW_HEIGHT, 24, 8),
     ]),
     ("Qualité", True, [
@@ -602,7 +631,7 @@ def _group_in_rows(panels: list[dict[str, Any]]) -> list[dict[str, Any]]:
         children = []
         for panel_title, x, dy, w, h in present:
             if panel_title == "Santé des conteneurs" and "Upptime : accès depuis l'extérieur" not in by_title:
-                w = 24  # no Infinity: the health timeline takes the whole row
+                w = 21  # no Infinity: the health timeline also takes the Upptime table's place
             children.append({**by_title[panel_title], "gridPos": {"x": x, "y": y + dy, "w": w, "h": h}})
         if collapsed:
             row["panels"] = children

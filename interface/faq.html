@@ -2369,7 +2369,7 @@
                         <td>
                           <a href="https://tangmomb.github.io/status/">Upptime</a>
                         </td>
-                        <td>GitHub Actions, toutes les 5 min</td>
+                        <td>GitHub Actions, programmé toutes les 5 min, en pratique quelques fois par jour (voir le détail ci-dessous)</td>
                         <td>Site inaccessible ou réponse en plus de 5 s</td>
                         <td>E-mail via Upptime et issue GitHub en cas de panne</td>
                       </tr>
@@ -2380,7 +2380,7 @@
                         <td>
                           <a href="https://tangmomb.github.io/status/">Upptime</a>
                         </td>
-                        <td>GitHub Actions, toutes les 5 min</td>
+                        <td>GitHub Actions, programmé toutes les 5 min, en pratique quelques fois par jour (voir le détail ci-dessous)</td>
                         <td>
                           URL publique inaccessible, réponse autre que HTTP 200 ou
                           réponse en plus de 3 s
@@ -2394,7 +2394,7 @@
                         <td>
                           <a href="https://tangmomb.github.io/status/">Upptime</a>
                         </td>
-                        <td>GitHub Actions, toutes les 5 min</td>
+                        <td>GitHub Actions, programmé toutes les 5 min, en pratique quelques fois par jour (voir le détail ci-dessous)</td>
                         <td>
                           Interface de supervision inaccessible ou réponse en plus
                           de 5 s
@@ -2454,6 +2454,20 @@
                     comme dégradé. Vérifier que le RAG répond bien aux questions est
                     le rôle du
                     <a href="#maintenance-qualite">canari hebdomadaire</a>.
+                  </p>
+                  <p>
+                    Limite connue : Upptime tourne sur le plan gratuit de GitHub
+                    Actions. Ses tests sont programmés toutes les 5 minutes, mais
+                    GitHub retarde ou saute les tâches programmées des dépôts peu
+                    actifs, sans garantie d’horaire. En pratique, Upptime ne passe
+                    que 2 à 4 fois par jour : une panne courte peut lui échapper, et
+                    sa disponibilité mesurée (y compris pour l’objectif de 99&nbsp;%)
+                    repose sur peu de mesures. L’heure de son dernier passage est
+                    affichée dans Grafana. Les pannes de l’API restent repérées
+                    rapidement par les alertes Grafana (erreurs 5xx, santé des
+                    conteneurs) et par Beszel si le VPS ne répond plus. Un test
+                    externe vraiment toutes les 5 minutes demanderait un service
+                    dédié ou un déclencheur externe.
                   </p>
                   <p>
                     Sur le VPS, Beszel suit le processeur, la mémoire, le disque et

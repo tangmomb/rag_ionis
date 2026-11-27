@@ -1,0 +1,10 @@
+[Unit]
+Description=Record when Upptime last checked the sites, every 10 minutes
+
+[Timer]
+OnCalendar=*:0/10
+AccuracySec=30s
+Unit=rag-ionis-upptime-lastcheck.service
+
+[Install]
+WantedBy=timers.target

@@ -204,14 +204,20 @@ def _target(uid: str, expr: str, legend: str = "", instant: bool = False) -> dic
     }
 
 
-def _stat(uid: str, title: str, expr: str, x: int, unit: str = "short", red_above: float | None = None) -> dict:
+# The Infos panel spans the full width above every other panel.
+INFOS_HEIGHT = 9
+
+
+def _stat(
+    uid: str, title: str, expr: str, x: int, w: int = 5, unit: str = "short", red_above: float | None = None,
+) -> dict:
     steps = [{"color": "green", "value": None}]
     if red_above is not None:
         steps.append({"color": "red", "value": red_above})
     return {
         "type": "stat",
         "title": title,
-        "gridPos": {"x": x, "y": 0, "w": 4, "h": 4},
+        "gridPos": {"x": x, "y": INFOS_HEIGHT, "w": w, "h": 4},
         "datasource": _loki(uid),
         "targets": [_target(uid, expr, instant=True)],
         "fieldConfig": {
@@ -251,7 +257,7 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
     }
     return _timeseries(
         title,
-        {"x": x, "y": 13, "w": 12, "h": 8},
+        {"x": x, "y": INFOS_HEIGHT + 13, "w": 12, "h": 8},
         datasource,
         [target],
         unit="percentunit",
@@ -265,46 +271,15 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
 # Keep in sync with the timers in deploy/systemd/ and the FAQ section
 # "Comment la santé du système est-elle surveillée ?" (interface/faq.html).
 INFOS_MARKDOWN = f"""\
-Qui lance quoi et quand, en heure de Paris.
-Détails : [FAQ](https://ionis.tanguym.fr/faq#maintenance-disponibilite) · [runbook]({RUNBOOK_URL})
+| En continu | Chaque jour (timers systemd) | Chaque semaine et chaque mois | Alertes, toutes par e-mail |
+|---|---|---|---|
+| **Chaque question** : 1 log API (Loki) et 1 trace Phoenix<br>**Alloy** : logs Docker et systemd vers Loki<br>**Docker** : Postgres toutes les 5 s, API 15 s, Phoenix 60 s<br>**Beszel** : CPU, RAM, disque, conteneurs<br>**Upptime** : site, `/health` et Beszel toutes les 5 min<br>**Grafana** : alertes évaluées toutes les 5 min | **0 h 30–0 h 45** : sauvegarde Postgres et Phoenix vers S3<br>**4 h** : rapport qualité (canari complet le samedi)<br>**8 h–12 h** : conversations simulées, premières questions<br>**12 h 30** : lot de relances (Mistral Batch)<br>**16 h–20 h** : relances envoyées<br>**21 h** : statistiques, si nécessaire<br>**22 h 30** : questions simulées du lendemain | **Lundi 1 h 15** : test de restauration<br>**Dimanche 21 h 30** : mise à jour des vidéos<br>**1er et 15 du mois, 2 h** : recall sur le golden dataset | **Grafana** : 3 réponses 5xx en 15 min, 2 `rag_failed` en 30 min, p95 > 10 s sur 3 h, plus de 20 refus 429 en 1 h, aucun log systemd depuis 26 h<br>**VPS** : une tâche systemd échoue (avec la fin de son journal)<br>**Healthchecks.io** : une des 6 tâches surveillées absente ou en retard<br>**Upptime** : site lent ou inaccessible<br>**Beszel** : VPS injoignable ou saturé |
 
-**En continu**
-- Chaque question : 1 ligne de log API (Loki) et 1 trace Phoenix
-- Alloy : logs Docker et tâches systemd vers Loki
-- Docker : Postgres toutes les 5 s, API 15 s, Phoenix 60 s
-- Beszel : CPU, RAM, disque, conteneurs
-- Upptime (GitHub Actions) : site, `/health` et Beszel toutes les 5 min
-- Grafana : alertes évaluées toutes les 5 min
-
-**Chaque jour** (timers systemd)
-- 0 h 30–0 h 45 : sauvegarde Postgres et Phoenix vers S3
-- 4 h : rapport qualité (canari complet le samedi)
-- 8 h–12 h : conversations simulées, premières questions
-- 12 h 30 : lot de relances (Mistral Batch)
-- 16 h–20 h : relances envoyées
-- 21 h : statistiques, si nécessaire
-- 22 h 30 : questions simulées du lendemain
-
-**Chaque semaine**
-- Lundi 1 h 15 : test de restauration
-- Dimanche 21 h 30 : mise à jour des vidéos
-
-**Chaque mois**
-- 1er et 15 à 2 h : recall sur le golden dataset
-
-**Alertes**, toutes par e-mail
-- Grafana : 3 réponses 5xx en 15 min, 2 `rag_failed` en 30 min, p95 > 10 s sur 3 h, plus de 20 refus 429 en 1 h, aucun log systemd depuis 26 h
-- VPS : une tâche systemd échoue (avec la fin de son journal)
-- Healthchecks.io : une des 6 tâches surveillées absente ou en retard
-- Upptime : site lent ou inaccessible
-- Beszel : VPS injoignable ou saturé
-
-**Liens**
-- [Page de statut (Upptime)](https://tangmomb.github.io/status/)
-- [Beszel](https://monitor.tanguym.fr) : ressources du VPS
-- [Healthchecks](https://healthchecks.io/projects/) : tâches planifiées
-- [Phoenix](http://contabo:6006) via Tailscale (secours : `ssh -L 6006:127.0.0.1:6006 contabo`)
-- Retrouver une requête : `{{app="rag-ionis", service="api"}} | request_id=~"<référence>.*"`
+Heures de Paris. Détails : [FAQ](https://ionis.tanguym.fr/faq#maintenance-disponibilite) · [runbook]({RUNBOOK_URL}) · \
+[statut Upptime](https://tangmomb.github.io/status/) · [Beszel](https://monitor.tanguym.fr) · \
+[Healthchecks](https://healthchecks.io/projects/) · [Phoenix](http://contabo:6006) via Tailscale \
+(secours : `ssh -L 6006:127.0.0.1:6006 contabo`) · \
+retrouver une requête : `{{app="rag-ionis", service="api"}} | request_id=~"<référence>.*"`
 """
 
 
@@ -312,28 +287,29 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
     loki = _loki(loki_uid)
     answered = f'{API} | rag_event="rag_answered"'
     ready = f'{answered} | json ready="rag_answer_ready_ms" | __error__="" | unwrap ready'
+    top = INFOS_HEIGHT
     panels: list[dict[str, Any]] = [
-        _stat(loki_uid, "Questions répondues", f"sum(count_over_time({answered} [$__range]))", 0),
-        _stat(loki_uid, "Questions en échec", f'sum(count_over_time({API} | rag_event="rag_failed" [$__range]))', 4, red_above=1),
-        _stat(loki_uid, "Réponses 5xx", f"sum(count_over_time({API} | status >= 500 [$__range]))", 8, red_above=1),
-        _stat(loki_uid, "Refusées (429)", f"sum(count_over_time({API} | status = 429 [$__range]))", 12, red_above=20),
-        _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 16, unit="ms", red_above=10_000),
         {
             "type": "text",
             "title": "Infos",
-            "gridPos": {"x": 20, "y": 0, "w": 4, "h": 13},
+            "gridPos": {"x": 0, "y": 0, "w": 24, "h": INFOS_HEIGHT},
             "options": {"mode": "markdown", "content": INFOS_MARKDOWN},
         },
+        _stat(loki_uid, "Questions répondues", f"sum(count_over_time({answered} [$__range]))", 0),
+        _stat(loki_uid, "Questions en échec", f'sum(count_over_time({API} | rag_event="rag_failed" [$__range]))', 5, red_above=1),
+        _stat(loki_uid, "Réponses 5xx", f"sum(count_over_time({API} | status >= 500 [$__range]))", 10, red_above=1),
+        _stat(loki_uid, "Refusées (429)", f"sum(count_over_time({API} | status = 429 [$__range]))", 15, red_above=20),
+        _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 20, w=4, unit="ms", red_above=10_000),
         _timeseries(
             "Questions par heure",
-            {"x": 0, "y": 4, "w": 10, "h": 9},
+            {"x": 0, "y": top + 4, "w": 12, "h": 9},
             loki,
             [_target(loki_uid, f'sum by (rag_event) (count_over_time({API} | rag_event=~"rag_answered|rag_failed" [1h]))', "{{rag_event}}")],
             custom={"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}},
         ),
         _timeseries(
             "Latence « réponse prête » (fenêtre 1 h)",
-            {"x": 10, "y": 4, "w": 10, "h": 9},
+            {"x": 12, "y": top + 4, "w": 12, "h": 9},
             loki,
             [
                 _target(loki_uid, f"quantile_over_time(0.5, {ready} [1h]) by ()", "p50"),
@@ -364,7 +340,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
     panels += [
         _timeseries(
             "Codes HTTP ≥ 400",
-            {"x": 0, "y": 21, "w": 12, "h": 8},
+            {"x": 0, "y": top + 21, "w": 12, "h": 8},
             loki,
             [_target(loki_uid, f"sum by (status) (count_over_time({API} | status >= 400 [$__interval]))", "{{status}}")],
             custom={"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}},
@@ -372,7 +348,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         {
             "type": "logs",
             "title": "Erreurs récentes (API et tâches)",
-            "gridPos": {"x": 12, "y": 21, "w": 12, "h": 8},
+            "gridPos": {"x": 12, "y": top + 21, "w": 12, "h": 8},
             "datasource": loki,
             "targets": [
                 _target(

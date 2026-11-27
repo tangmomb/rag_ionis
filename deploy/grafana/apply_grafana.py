@@ -51,6 +51,13 @@ HEALTH_SERVICES = (("postgres", "Postgres"), ("api", "API"), ("phoenix", "Phoeni
 BACKUP = '{app="rag-ionis", unit="rag-ionis-backup.service"}'
 BACKUP_FAILURE = '{app="rag-ionis", unit="rag-ionis-notify-failure@rag-ionis-backup.service.service"}'
 RESTORE = '{app="rag-ionis", unit="rag-ionis-monitor@restore.service"}'
+# Content updates (deploy/run-scheduled-update.sh): weekly videos, stats every 3 days.
+UPDATE_VIDEOS = '{app="rag-ionis", unit="rag-ionis-update@videos.service"}'
+UPDATE_STATS = '{app="rag-ionis", unit="rag-ionis-update@stats.service"}'
+VIDEOS_SUMMARY = r"terminee: (?P<new>[0-9]+) nouvelle\(s\), (?P<done>[0-9]+) pipeline\(s\) termine\(s\), (?P<err>[0-9]+) erreur"
+STATS_SUMMARY = r"terminee: (?P<videos>[0-9]+) video\(s\), (?P<snaps>[0-9]+) snapshot\(s\), (?P<err>[0-9]+) erreur"
+# History panels look further back than the dashboard's 24 h: these tasks run weekly.
+HISTORY_WINDOW = "30d"
 # One JSON line per finished simulator batch, from deploy/systemd/rag-ionis-llm-batches.py.
 LLM_BATCHES = '{app="rag-ionis", unit="rag-ionis-llm-batches.service"}'
 # One JSON line every 10 min from deploy/systemd/rag-ionis-upptime-lastcheck.py.
@@ -544,6 +551,41 @@ def _backup_panels(uid: str) -> list[dict]:
                 )
             ],
             "options": {"showTime": True, "wrapLogMessage": True, "sortOrder": "Descending", "enableLogDetails": False},
+            "timeFrom": HISTORY_WINDOW,
+        },
+    ]
+
+
+def _content_update_panels(uid: str) -> list[dict]:
+    def last(selector: str, pattern: str, field: str) -> str:
+        return (
+            f'last_over_time({selector} |= "terminee" | regexp `{pattern}` '
+            f"| unwrap {field} [{HISTORY_WINDOW}]) by ()"
+        )
+
+    return [
+        _value_stat(uid, "Dernière mise à jour des vidéos", _last_line_time(UPDATE_VIDEOS, "terminee", HISTORY_WINDOW), "dateTimeFromNow"),
+        _value_stat(uid, "Nouvelles vidéos", last(UPDATE_VIDEOS, VIDEOS_SUMMARY, "new"), "short"),
+        _value_stat(uid, "Vidéos traitées", last(UPDATE_VIDEOS, VIDEOS_SUMMARY, "done"), "short"),
+        _value_stat(uid, "Erreurs (vidéos)", last(UPDATE_VIDEOS, VIDEOS_SUMMARY, "err"), "short", red_above=1),
+        _value_stat(uid, "Dernière mise à jour des stats", _last_line_time(UPDATE_STATS, "terminee", HISTORY_WINDOW), "dateTimeFromNow"),
+        _value_stat(uid, "Vidéos suivies", last(UPDATE_STATS, STATS_SUMMARY, "videos"), "short"),
+        _value_stat(uid, "Erreurs (stats)", last(UPDATE_STATS, STATS_SUMMARY, "err"), "short", red_above=1),
+        {
+            "type": "logs",
+            "title": "Historique des mises à jour du contenu",
+            "gridPos": {"x": 0, "y": 0, "w": 24, "h": 7},
+            "datasource": _loki(uid),
+            "targets": [
+                _target(
+                    uid,
+                    '{app="rag-ionis", unit=~"rag-ionis-update@(videos|stats).service'
+                    '|rag-ionis-notify-failure@rag-ionis-update@(videos|stats).service.service"} '
+                    '|~ "Mise a jour des .* terminee|update skipped|Email alert sent"',
+                )
+            ],
+            "options": {"showTime": True, "wrapLogMessage": True, "sortOrder": "Descending", "enableLogDetails": False},
+            "timeFrom": HISTORY_WINDOW,
         },
     ]
 
@@ -681,6 +723,26 @@ PANEL_DESCRIPTIONS = {
         "Un point par jour : heure de soumission du batch de jour à Mistral et heure à laquelle "
         "Mistral l'a terminé (heure de Paris). Le simulateur ne lit le résultat qu'à 16 h."
     ),
+    "Dernière mise à jour des vidéos": (
+        "Heure de la dernière mise à jour des vidéos terminée (chaque dimanche à 21 h 30) : la chaîne "
+        "YouTube est relue, puis les nouvelles vidéos sont transcrites et indexées."
+    ),
+    "Nouvelles vidéos": "Vidéos apparues sur la chaîne YouTube lors de la dernière mise à jour.",
+    "Vidéos traitées": (
+        "Vidéos dont le traitement complet (transcription, découpage, indexation) s'est terminé lors "
+        "de la dernière mise à jour."
+    ),
+    "Erreurs (vidéos)": "Vidéos en erreur lors de la dernière mise à jour. Rouge dès 1.",
+    "Dernière mise à jour des stats": (
+        "Heure du dernier rafraîchissement des statistiques YouTube (vues, likes, commentaires). "
+        "Le timer passe chaque soir à 21 h et ne relance que si la dernière réussite date de 3 jours."
+    ),
+    "Vidéos suivies": "Nombre de vidéos du corpus dont les statistiques ont été relevées.",
+    "Erreurs (stats)": "Vidéos en erreur lors du dernier rafraîchissement des statistiques. Rouge dès 1.",
+    "Historique des mises à jour du contenu": (
+        "30 derniers jours : résumé de chaque mise à jour des vidéos et des statistiques, passages "
+        "sautés (moins de 3 jours depuis la dernière réussite) et e-mails d'échec."
+    ),
     "Dernière sauvegarde réussie": (
         "Heure de la dernière ligne « Sauvegarde … terminée » écrite par la sauvegarde nocturne "
         "(Postgres et Phoenix vers S3 Scaleway, chaque nuit entre 0 h 30 et 0 h 45)."
@@ -759,6 +821,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _health_timeline(loki_uid, top + 4),
         _upptime_last_check(loki_uid),
         *_backup_panels(loki_uid),
+        *_content_update_panels(loki_uid),
         *_batch_panels(loki_uid, "nuit", "Batch de nuit"),
         *_batch_panels(loki_uid, "jour", "Batch de jour"),
         _timeseries(
@@ -883,6 +946,16 @@ DASHBOARD_ROWS = [
         ("Dernier test de restauration", 17, 0, 3, 4),
         ("Test de restauration (8 j)", 20, 0, 4, 4),
         ("Historique des sauvegardes et des tests", 0, 4, 24, 7),
+    ]),
+    ("Mise à jour du contenu", False, [
+        ("Dernière mise à jour des vidéos", 0, 0, 4, 4),
+        ("Nouvelles vidéos", 4, 0, 3, 4),
+        ("Vidéos traitées", 7, 0, 3, 4),
+        ("Erreurs (vidéos)", 10, 0, 3, 4),
+        ("Dernière mise à jour des stats", 13, 0, 4, 4),
+        ("Vidéos suivies", 17, 0, 4, 4),
+        ("Erreurs (stats)", 21, 0, 3, 4),
+        ("Historique des mises à jour du contenu", 0, 4, 24, 7),
     ]),
     ("Canari", False, [
         ("Recall : dernier canari et semaine précédente", 0, 0, 12, 8),

@@ -283,6 +283,57 @@ retrouver une requête : `{{app="rag-ionis", service="api"}} | request_id=~"<ré
 """
 
 
+# Shown in the ⓘ tooltip next to each panel title: what the panel counts, in plain words.
+PANEL_DESCRIPTIONS = {
+    "Questions répondues": (
+        "Compte les lignes de log de l'API dont le champ JSON rag_event vaut « rag_answered » "
+        "sur la période choisie : une ligne par question qui a reçu une réponse."
+    ),
+    "Questions en échec": (
+        "Compte les lignes de log de l'API dont le champ rag_event vaut « rag_failed » : le RAG a "
+        "planté en traitant la question. Le champ error de la ligne donne la cause. Rouge dès 1."
+    ),
+    "Réponses 5xx": (
+        "Compte les lignes de log de l'API dont le champ status vaut 500 ou plus : erreur côté "
+        "serveur. Rouge dès 1."
+    ),
+    "Refusées (429)": (
+        "Compte les lignes de log de l'API dont le champ status vaut 429 : question refusée par la "
+        "limite par IP ou par le budget journalier. Rouge au-delà de 20."
+    ),
+    "Réponse prête p95": (
+        "Sur les lignes « rag_answered », lit le champ rag_answer_ready_ms et garde le 95e "
+        "percentile : 95 % des questions ont eu leur réponse prête en moins de ce temps. "
+        "Rouge au-delà de 10 s."
+    ),
+    "Questions par heure": (
+        "Nombre de lignes « rag_answered » et « rag_failed » de l'API, heure par heure."
+    ),
+    "Latence « réponse prête » (fenêtre 1 h)": (
+        "Médiane (p50) et 95e percentile (p95) du champ rag_answer_ready_ms, calculés sur l'heure "
+        "écoulée à chaque point. La ligne rouge marque l'objectif de 10 s."
+    ),
+    "Recall du golden dataset (seuil 80 %)": (
+        "Ne vient pas des logs : lit l'historique des rapports (/api/monitoring/history). Part des "
+        "vidéos et des extraits attendus que la recherche retrouve sur le golden dataset, mesurée "
+        "les 1er et 15 du mois et à chaque déploiement qui touche la recherche."
+    ),
+    "Fidélité des réponses (seuil 80 %)": (
+        "Ne vient pas des logs : lit l'historique des rapports (/api/monitoring/history). Note du "
+        "juge LLM sur les réponses de la veille (rapport de 4 h) et sur le canari du samedi : les "
+        "réponses s'appuient-elles bien sur les sources ?"
+    ),
+    "Codes HTTP ≥ 400": (
+        "Compte les lignes de log de l'API par valeur du champ status, pour tous les codes d'erreur "
+        "(400 et plus) : 404, 429, 500…"
+    ),
+    "Erreurs récentes (API et tâches)": (
+        "Lignes brutes de tous les services (API, base, Phoenix, tâches systemd) qui contiennent "
+        "traceback, un niveau error ou critical, « échec » ou « failed ». Les plus récentes en haut."
+    ),
+}
+
+
 def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
     loki = _loki(loki_uid)
     answered = f'{API} | rag_event="rag_answered"'
@@ -359,6 +410,9 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
             "options": {"showTime": True, "wrapLogMessage": True, "sortOrder": "Descending"},
         },
     ]
+    for panel in panels:
+        if panel["title"] in PANEL_DESCRIPTIONS:
+            panel["description"] = PANEL_DESCRIPTIONS[panel["title"]]
     return {
         "uid": DASHBOARD_UID,
         "title": "RAG IONIS — santé",

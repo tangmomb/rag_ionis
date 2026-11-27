@@ -262,13 +262,48 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
     )
 
 
-LINKS_MARKDOWN = f"""\
-**Alertes** : e-mail. **Runbook** : [docs/exploitation.md]({RUNBOOK_URL})
+# Keep in sync with the timers in deploy/systemd/ and the FAQ section
+# "Comment la santé du système est-elle surveillée ?" (interface/faq.html).
+INFOS_MARKDOWN = f"""\
+Qui lance quoi et quand, en heure de Paris.
+Détails : [FAQ](https://ionis.tanguym.fr/faq#maintenance-disponibilite) · [runbook]({RUNBOOK_URL})
 
-- [Page de statut (Upptime)](https://tangmomb.github.io/status/) — disponibilité vue de l'extérieur
-- [Beszel](https://monitor.tanguym.fr) — CPU, RAM, disque du VPS
-- [Healthchecks](https://healthchecks.io/projects/) — tâches planifiées (sauvegarde, rapports, restauration)
-- [Phoenix](http://contabo:6006) — réseau privé Tailscale (secours : `ssh -L 6006:127.0.0.1:6006 contabo`)
+**En continu**
+- Chaque question : 1 ligne de log API (Loki) et 1 trace Phoenix
+- Alloy : logs Docker et tâches systemd vers Loki
+- Docker : Postgres toutes les 5 s, API 15 s, Phoenix 60 s
+- Beszel : CPU, RAM, disque, conteneurs
+- Upptime (GitHub Actions) : site, `/health` et Beszel toutes les 5 min
+- Grafana : alertes évaluées toutes les 5 min
+
+**Chaque jour** (timers systemd)
+- 0 h 30–0 h 45 : sauvegarde Postgres et Phoenix vers S3
+- 4 h : rapport qualité (canari complet le samedi)
+- 8 h–12 h : conversations simulées, premières questions
+- 12 h 30 : lot de relances (Mistral Batch)
+- 16 h–20 h : relances envoyées
+- 21 h : statistiques, si nécessaire
+- 22 h 30 : questions simulées du lendemain
+
+**Chaque semaine**
+- Lundi 1 h 15 : test de restauration
+- Dimanche 21 h 30 : mise à jour des vidéos
+
+**Chaque mois**
+- 1er et 15 à 2 h : recall sur le golden dataset
+
+**Alertes**, toutes par e-mail
+- Grafana : 3 réponses 5xx en 15 min, 2 `rag_failed` en 30 min, p95 > 10 s sur 3 h, plus de 20 refus 429 en 1 h, aucun log systemd depuis 26 h
+- VPS : une tâche systemd échoue (avec la fin de son journal)
+- Healthchecks.io : une des 6 tâches surveillées absente ou en retard
+- Upptime : site lent ou inaccessible
+- Beszel : VPS injoignable ou saturé
+
+**Liens**
+- [Page de statut (Upptime)](https://tangmomb.github.io/status/)
+- [Beszel](https://monitor.tanguym.fr) : ressources du VPS
+- [Healthchecks](https://healthchecks.io/projects/) : tâches planifiées
+- [Phoenix](http://contabo:6006) via Tailscale (secours : `ssh -L 6006:127.0.0.1:6006 contabo`)
 - Retrouver une requête : `{{app="rag-ionis", service="api"}} | request_id=~"<référence>.*"`
 """
 
@@ -285,9 +320,9 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 16, unit="ms", red_above=10_000),
         {
             "type": "text",
-            "title": "Liens",
+            "title": "Infos",
             "gridPos": {"x": 20, "y": 0, "w": 4, "h": 13},
-            "options": {"mode": "markdown", "content": LINKS_MARKDOWN},
+            "options": {"mode": "markdown", "content": INFOS_MARKDOWN},
         },
         _timeseries(
             "Questions par heure",

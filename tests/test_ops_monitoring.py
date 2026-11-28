@@ -214,14 +214,12 @@ class TaskLogTests(unittest.TestCase):
         self.assertEqual(json.loads(result.stdout), {"event": "backup", "status": "failed", "exit_code": 1,
                                                      "step": "postgres_dump"})
 
-    def test_failure_email_line_escapes_the_unit_name(self) -> None:
+    def test_failure_email_writes_no_log_line_of_its_own(self) -> None:
+        # The failure is the task's `status` = `failed` field; the e-mail is only its consequence.
         script = (SYSTEMD_DIR / "rag-ionis-notify-failure.sh").read_text(encoding="utf-8")
         self.assertIn("Email alert sent for %s.", script)
-        code = re.search(r"/usr/bin/python3 -c '([^']*)' \"\$\{unit\}\"", script).group(1)
-        for unit in ("rag-ionis-backup.service", 'odd"unit\\x2d.service'):
-            with self.subTest(unit=unit):
-                line = run_python(code, unit)
-                self.assertEqual(json.loads(line), {"event": "failure_email", "unit": unit})
+        self.assertNotIn("failure_email", script)
+        self.assertNotIn("json.dumps", script)
 
     def test_content_updates_write_ok_or_failed_and_still_fail(self) -> None:
         sys.path.insert(0, str(ROOT_DIR))
@@ -320,7 +318,6 @@ class GrafanaTests(unittest.TestCase):
         expected = {
             "Dernière sauvegarde réussie": ('(event="backup" and status="ok") or event="backup_done"', '|= "terminée"'),
             "Sauvegarde des dernières 26 h": ('(event="backup" and status="ok")', '|= "terminée"'),
-            "Échecs sur 7 jours": ('event="backup" and status="failed"', '|= "Email alert sent"'),
             "Base Postgres": ("unwrap postgres_dump_bytes", "postgres.dump : (?P<size>"),
             "Base Phoenix": ("unwrap phoenix_db_bytes", "phoenix.db : (?P<size>"),
             "Dernier test de restauration": ('(event="restore" or (event="report_recorded" and kind="restore"))',
@@ -344,10 +341,11 @@ class GrafanaTests(unittest.TestCase):
                 self.assertIn(" or ", expr)
                 # The JSONL query comes first: `or` keeps it when both have a value.
                 self.assertLess(expr.index("| json"), expr.index(legacy))
-        # One failure writes both its `failed` line and the e-mail line: counted once.
+        # Failures come from the task's own line only, never from an e-mail log.
         failures = panels["Échecs sur 7 jours"]["targets"][0]["expr"]
-        self.assertTrue(failures.startswith("max(label_replace("))
-        self.assertEqual(failures.count("label_replace("), 3)
+        self.assertIn('event="backup" and status="failed"', failures)
+        self.assertNotIn("failure_email", failures)
+        self.assertNotIn("Email alert sent", failures)
 
     def test_task_row_headers_show_real_jsonl_lines(self) -> None:
         for title in ("Sauvegarde", "Mise à jour du contenu", "Mise à jour des statistiques"):

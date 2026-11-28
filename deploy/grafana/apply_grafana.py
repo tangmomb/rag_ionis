@@ -49,7 +49,6 @@ HEALTH = '{app="rag-ionis", unit="rag-ionis-container-health.service"}'
 HEALTH_SERVICES = (("postgres", "Postgres"), ("api", "API"), ("phoenix", "Phoenix"))
 # Nightly backup (rag-ionis-backup.sh, VPS only) and weekly restore test logs.
 BACKUP = '{app="rag-ionis", unit="rag-ionis-backup.service"}'
-BACKUP_FAILURE = '{app="rag-ionis", unit="rag-ionis-notify-failure@rag-ionis-backup.service.service"}'
 RESTORE = '{app="rag-ionis", unit="rag-ionis-monitor@restore.service"}'
 # Content updates (deploy/run-scheduled-update.sh): weekly videos, stats every 3 days.
 UPDATE_VIDEOS = '{app="rag-ionis", unit="rag-ionis-update@videos.service"}'
@@ -225,7 +224,7 @@ def _target(uid: str, expr: str, legend: str = "", instant: bool = False) -> dic
     }
 
 
-ALERTS_HEIGHT = 15
+ALERTS_HEIGHT = 14
 # Container health and Upptime share the row under the stats.
 HEALTH_ROW_HEIGHT = 6
 UPPTIME_SUMMARY_URL = "https://raw.githubusercontent.com/tangmomb/status/master/history/summary.json"
@@ -471,15 +470,6 @@ def _last_time(new: str, legacy: str, window: str) -> str:
     return f"({_last_line_time(new, window)} or {_last_line_time(legacy, window)}) * 1000"
 
 
-def _max_count(sources: dict[str, str], window: str) -> str:
-    """Largest line count among `sources` (name: log query): one failure seen by several, once."""
-    counts = " or ".join(
-        f'label_replace(sum(count_over_time({lines} [{window}])), "source", "{name}", "", "")'
-        for name, lines in sources.items()
-    )
-    return f"max({counts}) or vector(0)"
-
-
 def _count(new: str, legacy: str, window: str) -> str:
     """Number of JSONL lines, else of old text lines (transition), 0 if none."""
     return (
@@ -534,6 +524,8 @@ def _backup_panels(uid: str) -> list[dict]:
     legacy_done = f'{BACKUP} |= "terminée"'
     restore = _json(RESTORE, '(event="restore" or (event="report_recorded" and kind="restore"))')
 
+    backup_failed = _json(BACKUP, 'event="backup" and status="failed"')
+
     def size(field: str, file: str) -> str:
         legacy = f'{BACKUP} |= "{file} : " | regexp "{file} : (?P<size>[0-9]+) octets" | unwrap size'
         return (
@@ -549,13 +541,8 @@ def _backup_panels(uid: str) -> list[dict]:
         ),
         _value_stat(
             uid, "Échecs sur 7 jours",
-            # The task's own `failed` line, and the e-mail as a safety net for the deaths where the
-            # task cannot write (SIGKILL, systemd timeout). Each failure writes both: max, not sum.
-            _max_count({
-                "task": _json(BACKUP, 'event="backup" and status="failed"'),
-                "email": _json(BACKUP_FAILURE, 'event="failure_email"'),
-                "email_text": f'{BACKUP_FAILURE} |= "Email alert sent"',
-            }, "7d"),
+            # The failure is a field of the task's own line; the e-mail has no line of its own.
+            f"sum(count_over_time({backup_failed} [7d])) or vector(0)",
             "short", no_value="0", red_above=1,
         ),
         _value_stat(uid, "Base Postgres", size("postgres_dump_bytes", "postgres.dump"), "decbytes"),
@@ -734,7 +721,6 @@ EXAMPLE_RESTORE = {
 EXAMPLE_RESTORE_FAILED = {
     "event": "restore", "status": "failed", "backup": "2026-11-29T2330Z", "exit_code": 1, "step": "s3_download",
 }
-EXAMPLE_BACKUP_FAILURE = {"event": "failure_email", "unit": "rag-ionis-backup.service"}
 EXAMPLE_VIDEOS = {"event": "videos_update", "status": "ok", "new_videos": 0, "pipelines_completed": 0, "errors": 0}
 EXAMPLE_VIDEOS_FAILED = {
     "event": "videos_update", "status": "failed", "exit_code": 1,
@@ -916,11 +902,11 @@ ALERTS_MARKDOWN = f"""Toutes les alertes arrivent par e-mail.
 | **Upptime** | site lent ou inaccessible depuis Internet |
 | **Beszel** | VPS injoignable ou saturé (CPU, RAM, disque) |
 
-**E-mail d'échec du VPS → log du serveur.** Quand la sauvegarde, le rapport qualité, le test de \
-restauration, une mise à jour ou le simulateur échoue, systemd lance `rag-ionis-notify-failure` : il \
-envoie l'e-mail avec la fin du journal et écrit une ligne. Exemple (log au format JSONL ; aucun échec \
-récent, ligne type) :
-{_log_example(EXAMPLE_BACKUP_FAILURE)}
+**E-mail d'échec du VPS : pas de log à lui.** Quand la sauvegarde, le rapport qualité, le test de \
+restauration, une mise à jour ou le simulateur s'arrête en erreur, systemd envoie l'e-mail avec la fin \
+du journal. L'échec se lit dans la ligne de la tâche elle-même : `status` = `failed`, avec `exit_code` \
+et l'étape en cause (voir les exemples de chaque groupe).
+
 [Règles d'alerte Grafana](https://sincerecuttlefish806.grafana.net/alerting/list) · \
 [Healthchecks]({HEALTHCHECKS_URL}) · [statut Upptime](https://tangmomb.github.io/status/) · \
 [Beszel](https://monitor.tanguym.fr) · que faire : [runbook]({RUNBOOK_URL}) · \
@@ -1019,10 +1005,10 @@ PANEL_DESCRIPTIONS = {
         "(timer arrêté, VPS éteint).",
     ),
     "Échecs sur 7 jours": _tip(
-        "lignes `backup` où `status` = `failed`, sur 7 jours ; en filet, les e-mails d'échec "
-        "(`failure_email`) de la sauvegarde, pour un arrêt brutal où le script n'a pas pu écrire sa ligne.",
-        "une sauvegarde en échec écrit les deux lignes : le panneau garde le plus grand des deux comptes, "
-        "sans les additionner. Rouge dès 1.",
+        "lignes `backup` où `status` = `failed`, sur 7 jours.",
+        "chaque échec envoie aussi un e-mail. Rouge dès 1. Une sauvegarde tuée brutalement (processus tué, "
+        "délai dépassé) n'écrit pas sa ligne : elle n'est pas comptée ici, mais l'e-mail et Healthchecks la "
+        "signalent.",
     ),
     "Base Postgres": _tip(
         "`postgres_dump_bytes` de la dernière ligne `backup` réussie.",

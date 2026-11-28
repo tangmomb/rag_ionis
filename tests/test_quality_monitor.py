@@ -219,6 +219,44 @@ class JudgeBatchTest(unittest.TestCase):
             [mock.call(file_id=file_id) for file_id in ("input", "output", "errors")],
         )
 
+    def test_tokens_of_every_answer_are_summed_even_rejected_ones(self) -> None:
+        items = {
+            "0": quality.judge_input_from_trace(rag_trace("t1")),
+            "1": quality.judge_input_from_trace(rag_trace("t2")),
+        }
+        valid = json.dumps({"fidelite": "fidele", "pertinence": "pertinente", "explication": "OK"})
+
+        def row(custom_id: str, content: str, prompt: int, completion: int) -> dict:
+            return {"custom_id": custom_id, "response": {"status_code": 200, "body": {
+                "choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                "usage": {"prompt_tokens": prompt, "completion_tokens": completion,
+                          "prompt_tokens_details": {"cached_tokens": 10},
+                          "completion_tokens_details": {"reasoning_tokens": completion - 5}},
+            }}}
+
+        rows = [row("0", valid, 1000, 300), row("1", "pas du JSON", 2000, 400)]
+        usage = quality.JudgeUsage()
+        with (
+            mock.patch("mistralai.client.Mistral") as factory,
+            mock.patch.dict("os.environ", {"MISTRAL_API_KEY": "test"}),
+        ):
+            mistral = factory.return_value.__enter__.return_value
+            mistral.files.upload.return_value = SimpleNamespace(id="input")
+            mistral.batch.jobs.create.return_value = SimpleNamespace(
+                id="job", status="SUCCESS", output_file="output", error_file=None
+            )
+            mistral.files.download.return_value.read.return_value = "\n".join(map(json.dumps, rows)).encode()
+            results = quality.judge_batch(items, model="mistral-large-latest", deadline=float("inf"), usage=usage)
+
+        self.assertEqual(list(results), ["0"])
+        self.assertEqual(usage, quality.JudgeUsage(3000, 20, 700, 690))
+        # Half of (2980 input × 0.70 + 20 cached × 0.07 + 700 output × 2.10) per million tokens.
+        self.assertAlmostEqual(
+            usage.cost_usd("mistral-large-latest"), 0.5 * (2980 * 0.70 + 20 * 0.07 + 700 * 2.10) / 1_000_000,
+            places=6,  # the stored price is rounded to the micro-dollar
+        )
+        self.assertIsNone(usage.cost_usd("modele-sans-tarif"))
+
 
 class HelpersTest(unittest.TestCase):
     def test_paris_day_window_follows_daylight_saving(self) -> None:
@@ -325,6 +363,29 @@ class ReportMetricsTest(unittest.TestCase):
         self.assertIsNone(metrics["traffic_faithfulness"])
         self.assertNotIn("canary_asked", metrics)
         self.assertIsNone(metrics["average_cost_per_request_usd"])
+        self.assertNotIn("judge_cost_usd", metrics)
+
+    def test_metrics_carry_the_judge_batch_tokens_and_price(self) -> None:
+        metrics = quality.report_metrics(
+            day=date(2026, 11, 28),
+            requests=0,
+            errors=0,
+            answer_ready_ms=[],
+            traffic_cost_usd=0.0,
+            feedback=(0, 0),
+            traffic_judge=quality.JudgeSummary(),
+            canary=None,
+            canary_judge=None,
+            judge_model="mistral-large-latest",
+            judge_usage=quality.JudgeUsage(prompt_tokens=1_000_000, cached_tokens=0,
+                                           completion_tokens=100_000, reasoning_tokens=80_000),
+        )
+
+        self.assertEqual(
+            {key: metrics[key] for key in metrics if key.startswith("judge_") and key != "judge_model"},
+            {"judge_prompt_tokens": 1_000_000, "judge_cached_tokens": 0, "judge_completion_tokens": 100_000,
+             "judge_reasoning_tokens": 80_000, "judge_cost_usd": round(0.5 * (0.70 + 0.21), 6)},
+        )
 
     def test_average_cost_includes_embedding_and_rerank(self) -> None:
         metrics = quality.report_metrics(
@@ -381,6 +442,26 @@ class ReportTest(unittest.TestCase):
         message, _ = self.report(requests=0)
 
         self.assertIn("Coût moyen par question : —", message)
+
+    def test_llm_calls_without_tariff_are_an_anomaly(self) -> None:
+        message, anomalies = self.report(unpriced_llm_calls=3)
+
+        self.assertTrue(message.startswith("🔴"))
+        self.assertEqual(anomalies, ["3 appel(s) LLM sans tarif : coût sous-estimé"])
+
+    def test_spans_are_repriced_with_their_cached_tokens(self) -> None:
+        spans = [
+            {"attributes": {"llm.model_name": "mistral-large-4", "llm.token_count.prompt": 1_000_000,
+                            "llm.token_count.completion": 0,
+                            "llm.token_count.prompt_details.cache_read": 1_000_000}},
+            {"attributes": {"llm.model_name": "modele-inconnu", "llm.token_count.prompt": 10,
+                            "llm.token_count.completion": 10}},
+        ]
+        with mock.patch.dict("os.environ", {"RAG_LLM_COST_RATES_USD_PER_MILLION": ""}):
+            total, unpriced = quality.estimated_cost_of_llm_spans(spans)
+
+        self.assertAlmostEqual(total, 0.07)
+        self.assertEqual(unpriced, 1)
 
     def test_budget_errors_and_low_canary_quality_are_anomalies(self) -> None:
         message, anomalies = self.report(

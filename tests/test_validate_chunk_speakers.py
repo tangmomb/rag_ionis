@@ -92,8 +92,8 @@ class ValidateChunkSpeakersTests(unittest.TestCase):
         self.assertFalse(speaker_item["additionalProperties"])
         self.assertFalse(schema["additionalProperties"])
         self.assertEqual(request_log["text"], body["text"])
-        self.assertEqual(body["max_output_tokens"], 2048)
-        self.assertEqual(request_log["max_output_tokens"], 2048)
+        self.assertNotIn("max_output_tokens", body)
+        self.assertNotIn("max_output_tokens", request_log)
         prompt = body["input"][1]["content"]
         self.assertIn('"video_title"', prompt)
         self.assertIn("Lou-Anne Corvedu présente son métier", prompt)
@@ -319,10 +319,7 @@ class ValidateChunkSpeakersTests(unittest.TestCase):
         self.assertIn('"Gilles Babinet"', answer)
         self.assertEqual(request_log["attempt_count"], 2)
         self.assertEqual(len(completions.calls), 2)
-        self.assertEqual(
-            completions.calls[0]["max_completion_tokens"],
-            2048,
-        )
+        self.assertNotIn("max_completion_tokens", completions.calls[0])
 
     def test_empty_parser_input_has_clear_error(self) -> None:
         with self.assertRaisesRegex(ValueError, "Reponse OpenAI vide"):

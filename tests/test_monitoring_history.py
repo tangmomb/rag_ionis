@@ -46,7 +46,7 @@ class HistoryShapeTest(unittest.TestCase):
             (AT, "quality", "ok", {"canary_faithfulness": 1, "traffic_faithfulness": None}),
             (AT, "quality", "anomaly", {
                 "day": "2026-11-17", "traffic_faithfulness": 0, "traffic_judged": 2,
-                "traffic_relevance": 0.5,
+                "traffic_relevance": 0.5, "judge_cost_usd": 0.0123,
             }),
             (AT, "quality", "failed", {"traffic_faithfulness": 0.8}),
         ]
@@ -57,6 +57,26 @@ class HistoryShapeTest(unittest.TestCase):
         self.assertEqual(result["traffic_faithfulness"], [{
             "at": AT.isoformat(), "day": "2026-11-17", "status": "anomaly",
             "traffic_faithfulness": 0, "traffic_judged": 2, "traffic_relevance": 0.5,
+            "judge_cost_usd": 0.0123,
+        }])
+
+    def test_simulator_batches_are_served_per_phase_dated_by_their_end(self) -> None:
+        batch = {
+            "event": "llm_batch", "phase": "jour", "job_id": "job", "status": "SUCCESS", "model": "mistral-large-4",
+            "requested": 30, "received": 29, "failed": 1, "received_at": "2026-11-29T12:31:00+01:00",
+            "sent_clock_s": 45013, "received_clock_s": 45060, "duration_s": 47, "prompt_tokens": 48812,
+            "cached_tokens": 0, "completion_tokens": 24735, "reasoning_tokens": 23767, "cost_usd": 0.043056,
+        }
+        rows = [(AT, "llm_batch", "anomaly", batch), (AT, "llm_batch", "ok", {"phase": "autre"})]
+
+        series = history.history_from_rows(rows)["llm_batches"]
+
+        self.assertEqual(series["nuit"], [])
+        self.assertEqual(series["jour"], [{
+            "at": "2026-11-29T12:31:00+01:00", "status": "anomaly", "model": "mistral-large-4",
+            "requested": 30.0, "received": 29.0, "failed": 1.0, "sent_clock_s": 45013.0,
+            "received_clock_s": 45060.0, "duration_s": 47.0, "prompt_tokens": 48812.0, "cached_tokens": 0.0,
+            "completion_tokens": 24735.0, "reasoning_tokens": 23767.0, "cost_usd": 0.043056,
         }])
 
     def test_no_message_or_user_data_is_exposed(self) -> None:

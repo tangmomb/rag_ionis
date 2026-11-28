@@ -203,7 +203,6 @@ def summary_response_body(
                 ),
             },
         ],
-        "max_output_tokens": max(256, max_chars // 2),
         "text": {
             "format": {
                 "type": "json_schema",

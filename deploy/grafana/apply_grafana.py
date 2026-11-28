@@ -30,9 +30,12 @@ import argparse
 import ast
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
+from functools import partial
+from html import escape
 from pathlib import Path
 from typing import Any
 
@@ -66,7 +69,6 @@ STATS_SUMMARY = r"terminee: (?P<videos>[0-9]+) video\(s\), (?P<snaps>[0-9]+) sna
 # History panels look further back than the dashboard's 24 h: these tasks run weekly.
 HISTORY_WINDOW = "30d"
 # One JSON line per finished simulator batch, from deploy/systemd/rag-ionis-llm-batches.py.
-LLM_BATCHES = '{app="rag-ionis", unit="rag-ionis-llm-batches.service"}'
 # One JSON line every 10 min from deploy/systemd/rag-ionis-upptime-lastcheck.py.
 UPPTIME_LASTCHECK = '{app="rag-ionis", unit="rag-ionis-upptime-lastcheck.service"}'
 
@@ -414,43 +416,71 @@ def _canary_comparison_panel(infinity_uid: str, title: str, group: str) -> dict:
     }
 
 
-def _batch_panels(uid: str, phase: str, label: str) -> list[dict]:
-    """Per day: requests sent and answers received, then send and receive time of day."""
+def _history_target(infinity_uid: str, root: str, columns: list[tuple[str, str]]) -> dict:
+    """Infinity query of one series of /api/monitoring/history, dated by its `at` field."""
+    datasource = {"type": INFINITY_TYPE, "uid": infinity_uid}
+    return {
+        "refId": "A",
+        "datasource": datasource,
+        "type": "json",
+        "source": "url",
+        "format": "table",
+        "parser": "backend",
+        "url": HISTORY_URL,
+        "url_options": {"method": "GET"},
+        "root_selector": root,
+        "columns": [{"selector": "at", "text": "Date", "type": "timestamp"}]
+        + [{"selector": selector, "text": text, "type": "number"} for selector, text in columns],
+    }
 
-    def daily(field: str, aggregate: str) -> str:
-        return (
-            f'{aggregate}({LLM_BATCHES} | json | phase="{phase}" | unwrap {field} '
-            "| __error__=\"\" [$__interval]) by ()"
-        )
 
-    def target(expr: str, legend: str, ref: str) -> dict:
-        return {**_target(uid, expr, legend), "refId": ref}
+def _history_price_stat(infinity_uid: str, title: str, root: str, field: str) -> dict:
+    """The latest `field` (USD) of a series of /api/monitoring/history."""
+    return {
+        "type": "stat",
+        "title": title,
+        "gridPos": {"x": 0, "y": 0, "w": 4, "h": 8},
+        "datasource": {"type": INFINITY_TYPE, "uid": infinity_uid},
+        "targets": [_history_target(infinity_uid, root, [(field, "Prix")])],
+        "fieldConfig": {
+            "defaults": {
+                "unit": "currencyUSD", "decimals": 3, "noValue": "inconnu",
+                "thresholds": {"mode": "absolute", "steps": [{"color": "text", "value": None}]},
+            },
+            "overrides": [],
+        },
+        "options": {
+            "reduceOptions": {"calcs": ["lastNotNull"], "fields": "/^Prix$/"},
+            "colorMode": "value", "graphMode": "none", "textMode": "value",
+        },
+    }
 
+
+def _batch_panels(infinity_uid: str, phase: str, label: str) -> list[dict]:
+    """One point per batch, from the llm_batch reports of monitoring.reports: requests sent and
+    answers received, send and receive time of day, then the estimated price of the last batch."""
+    datasource = {"type": INFINITY_TYPE, "uid": infinity_uid}
+    root = f"llm_batches.{phase}"
     counts = _timeseries(
         f"{label} : questions demandées et reçues",
         {"x": 0, "y": 0, "w": 12, "h": 7},
-        _loki(uid),
-        [
-            target(daily("requested", "sum_over_time"), "Demandées", "A"),
-            target(daily("received", "sum_over_time"), "Reçues", "B"),
-        ],
+        datasource,
+        [_history_target(infinity_uid, root, [("requested", "Demandées"), ("received", "Reçues")])],
         custom=HOURLY_LINE,
         min=0,
         decimals=0,
-    ) | {"interval": "1d"}
+    )
     times = _timeseries(
         f"{label} : heure d'envoi et de réception",
         {"x": 12, "y": 0, "w": 12, "h": 7},
-        _loki(uid),
-        [
-            target(daily("sent_clock_s", "min_over_time"), "Envoi", "A"),
-            target(daily("received_clock_s", "max_over_time"), "Réception", "B"),
-        ],
+        datasource,
+        [_history_target(infinity_uid, root, [("sent_clock_s", "Envoi"), ("received_clock_s", "Réception")])],
         # Seconds since Paris midnight, shown as HH:mm:ss: a batch ends within a minute.
         unit="clocks",
         custom=HOURLY_LINE,
-    ) | {"interval": "1d"}
-    return [counts, times]
+    )
+    price = _history_price_stat(infinity_uid, f"{label} : prix estimé du dernier batch", root, "cost_usd")
+    return [counts, times, price]
 
 
 def _json(selector: str, condition: str) -> str:
@@ -640,9 +670,14 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
     )
 
 
+JUDGE_PRICE_TITLE = "LLM juge : prix estimé du dernier batch"
+
+
 REPO_ROOT = Path(__file__).resolve().parents[2]
 NIGHT_PROMPT_TITLE = "Prompt du batch de nuit (questions du lendemain)"
 DAY_PROMPT_TITLE = "Prompt du batch de jour (relances)"
+JUDGE_TRAFFIC_PROMPT_TITLE = "Prompt du LLM juge (trafic réel)"
+JUDGE_CANARY_PROMPT_TITLE = "Prompt du LLM juge (canari)"
 
 
 def _source_constant(path: str, name: str) -> str:
@@ -654,23 +689,78 @@ def _source_constant(path: str, name: str) -> str:
     raise ValueError(f"{name} introuvable dans {path}")
 
 
-def _batch_request_yaml(comment: str, prompt: str, user_comment: str, user_content: str,
-                        response_format: str) -> str:
-    """One Mistral Batch request of the simulator, as YAML. The prompt and the model are read from
-    the simulator's source; the other settings mirror chat_request() in generate_synthetic_questions."""
-    model = _source_constant("utils/model_embedding/generate_synthetic_questions.py", "MODEL")
-    indented = "\n".join(f"      {line}" if line else "" for line in prompt.strip().splitlines())
+def _block(text: str) -> str:
+    """Text as the body of a YAML block scalar under `content: |`."""
+    return "\n".join(f"      {line}" if line else "" for line in text.strip().splitlines())
+
+
+def _request_yaml(comment: str, settings: list[str], prompt: str, user_comment: str, user_content: str,
+                  answer_comment: str, answer: str) -> str:
+    """One Mistral request and a real answer, as YAML. A one-line user message stays inline."""
+    if "\n" in user_content:
+        user = f"  - role: user  # {user_comment}\n    content: |\n{_block(user_content)}\n"
+    else:
+        user = f"  - role: user  # {user_comment}\n    content: '{user_content}'\n"
     return (
         f"# {comment}\n"
-        f"model: {model}\n"
-        "temperature: 0.7\n"
-        f"response_format: {response_format}\n"
-        "messages:\n"
+        + "".join(f"{setting}\n" for setting in settings)
+        + "messages:\n"
         "  - role: system\n"
         "    content: |\n"
-        f"{indented}\n"
-        f"  - role: user  # {user_comment}\n"
-        f"    content: '{user_content}'\n"
+        f"{_block(prompt)}\n"
+        f"{user}"
+        f"  - role: assistant  # {answer_comment}\n"
+        "    content: |\n"
+        f"{_block(answer)}\n"
+    )
+
+
+def _batch_request_yaml(comment: str, prompt: str, user_comment: str, user_content: str,
+                        response_format: str, answer_comment: str, answer: str) -> str:
+    """One Mistral Batch request of the simulator and a real answer. The prompt and the model are
+    read from the simulator's source; the other settings mirror chat_request() in
+    generate_synthetic_questions. The answer is copied by hand from a run on the VPS."""
+    model = _source_constant("utils/model_embedding/generate_synthetic_questions.py", "MODEL")
+    settings = [f"model: {model}", "temperature: 0.7", f"response_format: {response_format}"]
+    return _request_yaml(comment, settings, prompt, user_comment, user_content, answer_comment, answer)
+
+
+def _request_html(request_yaml: str) -> str:
+    """The YAML in a monospace block, coloured like Grafana's code editor (keys blue, values green,
+    comments grey), except the assistant message (the answer), all in orange."""
+    html_escape = partial(escape, quote=False)
+    request, answer = request_yaml.split("  - role: assistant", 1)
+
+    def coloured(code: str) -> str:
+        match = re.fullmatch(r"(\s*)(- )?(\w+)(:)(.*)", code)
+        if not match:  # a line of a block scalar: part of the value
+            return f'<span style="color:#7ec699">{html_escape(code)}</span>' if code.strip() else code
+        indent, dash, key, colon, value = match.groups()
+        if value.strip() and value.strip() != "|":
+            value = f'<span style="color:#7ec699">{html_escape(value)}</span>'
+        return (
+            f'{indent}{dash or ""}<span style="color:#6cb6ff">{key}</span>{colon}{value}'
+        )
+
+    def lines(text: str, highlight: bool) -> str:
+        out = []
+        for line in text.splitlines():
+            if line.startswith("# "):
+                code, gap, comment = "", "", line[2:]
+            else:
+                code, gap, comment = line.partition("  # ")
+            html = coloured(code) if highlight else html_escape(code)
+            if gap or line.startswith("# "):
+                html += f'<span style="color:#8e8e8e;font-style:italic">{"  " if gap else ""}# {html_escape(comment)}</span>'
+            out.append(html)
+        return "\n".join(out)
+
+    return (
+        '<pre style="margin:0;padding:0;background:none;border:none;font-size:12px;white-space:pre-wrap;word-break:normal;overflow-wrap:break-word">'
+        f"{lines(request, highlight=True)}\n"
+        f'<span style="color:#ff9830">{html_escape("  - role: assistant")}</span>'
+        f'<span style="color:#ff9830">{lines(answer, highlight=False)}</span>'
+        "</pre>"
     )
 
 
@@ -681,6 +771,9 @@ def _batch_prompt_panels() -> list[dict]:
         "JSON : une vidéo tirée au sort par conversation",
         '{"video": "<titre de la vidéo>", "chunks": ["<passage 1>", "<passage 2>", "…"]}',
         "text",
+        "exemple de réponse",
+        "Quels sont les principaux avantages pour les étudiants de participer au Forum Entreprises "
+        "organisé par Ionis-STM ?",
     )
     day = _batch_request_yaml(
         "Envoyée à 12 h 30, une requête par conversation encore ouverte (30 au plus).",
@@ -689,20 +782,83 @@ def _batch_prompt_panels() -> list[dict]:
         '{"question_initiale": "<question du matin>", "chunks_envoyes_par_le_systeme": '
         '["<passage>", "…"], "reponse_initiale": "<réponse du RAG>"}',
         "json_object",
+        "exemple de réponse",
+        '{"question": "Quels sont les avantages pour les entreprises de participer au Forum Entreprises '
+        "d'Ionis-STM ?\"}",
     )
-    return [
-        {
-            "type": "text",
-            "title": title,
-            "gridPos": {"x": 0, "y": 0, "w": 24, "h": 9},
-            "options": {
-                "mode": "code",
-                "code": {"language": "yaml", "showLineNumbers": False, "showMiniMap": False},
-                "content": content,
-            },
-        }
-        for title, content in ((NIGHT_PROMPT_TITLE, night), (DAY_PROMPT_TITLE, day))
+    return [_request_panel(NIGHT_PROMPT_TITLE, night), _request_panel(DAY_PROMPT_TITLE, day)]
+
+
+def _request_panel(title: str, request_yaml: str) -> dict:
+    return {
+        "type": "text",
+        "title": title,
+        "gridPos": {"x": 0, "y": 0, "w": 24, "h": 9},
+        # HTML rather than the code editor: the editor colours by syntax only, and the answer
+        # must stand out from the request.
+        "options": {"mode": "html", "content": _request_html(request_yaml)},
+    }
+
+
+def _judge_request_yaml(comment: str, answer: str) -> str:
+    """The LLM judge's Mistral Batch request (judge_batch() in interface/monitoring/quality.py)
+    and a real answer. The prompt and the model are read from that source; the
+    answer is copied by hand from a Phoenix annotation."""
+    source = "interface/monitoring/quality.py"
+    settings = [
+        f"model: {_source_constant(source, 'DEFAULT_JUDGE_MODEL')}  # QUALITY_JUDGE_MODEL s'il est défini",
+        "response_format: json_schema  # quality_judgment : fidelite, pertinence, explication",
     ]
+    user = (
+        "=== Message envoyé au modèle ===\n"
+        "<message reçu par le LLM qui a répondu : les sources numérotées [S1], [S2]…, puis la question>\n"
+        "\n"
+        "=== Réponse de l'assistant ===\n"
+        "<réponse du RAG>"
+    )
+    # FAITHFULNESS_SCORES and RELEVANCE_SCORES in quality.py: how the words become the percentage.
+    scoring = (
+        "\n# Le juge répond par des mots, convertis en score : fidele / pertinente = 1, "
+        "partiellement_fidele / partiellement_pertinente = 0,5, non_fidele / hors_sujet = 0."
+        "\n# Le pourcentage affiché est la moyenne de ces scores sur les réponses jugées ; "
+        "le seuil de 80 % porte sur la fidélité."
+    )
+    return _request_yaml(
+        comment + scoring, settings, _source_constant(source, "JUDGE_SYSTEM_PROMPT"),
+        "texte : la question, les sources et la réponse jugée", user, "exemple de réponse", answer,
+    )
+
+
+def _judge_answer(faithfulness: str, relevance: str, explanation: str) -> str:
+    return json.dumps(
+        {"fidelite": faithfulness, "pertinence": relevance, "explication": explanation},
+        ensure_ascii=False, indent=2,
+    )
+
+
+def _judge_prompt_panels() -> list[dict]:
+    traffic = _judge_request_yaml(
+        "Envoyée à 4 h, une requête par question du trafic réel de la veille.",
+        _judge_answer(
+            "fidele", "pertinente",
+            "Toutes les affirmations de la réponse (responsabilité marketing des produits matures, plans "
+            "stratégique et opérationnel, campagnes, budgets, projets transverses, coordination, contacts "
+            "internes et externes) sont directement appuyées par les propos d'Heidi Marques dans la source "
+            "vidéo. La réponse traite exactement la question posée sur les principales missions de son poste.",
+        ),
+    )
+    canary = _judge_request_yaml(
+        "Envoyée le samedi à 4 h, dans le même batch que le trafic réel : une requête par question "
+        "du jeu de référence posée au RAG.",
+        _judge_answer(
+            "fidele", "pertinente",
+            "Aucune des sources fournies ne mentionne spécifiquement le Bitcoin (la source 1 évoque "
+            "seulement la blockchain de manière générale). L'assistant reconnaît correctement cette "
+            "absence et explique clairement pourquoi il ne peut pas répondre à la question, sans inventer "
+            "d'informations.",
+        ),
+    )
+    return [_request_panel(JUDGE_TRAFFIC_PROMPT_TITLE, traffic), _request_panel(JUDGE_CANARY_PROMPT_TITLE, canary)]
 
 
 CANARY_HISTORY_TITLE = "Canari dans le temps (seuil 80 %)"
@@ -795,11 +951,23 @@ EXAMPLE_VIDEOS_FAILED = {
 }
 EXAMPLE_STATS = {"event": "stats_update", "status": "ok", "videos_updated": 209, "stats_snapshots": 209, "errors": 0}
 EXAMPLE_STATS_SKIPPED = {"event": "stats_update", "status": "skipped", "age_s": 172627, "minimum_interval_s": 255600}
+# The report of 25 November 2026, as stored. Reports from 29 November also carry the judge's
+# batch: judge_prompt_tokens, judge_cached_tokens, judge_completion_tokens, judge_reasoning_tokens
+# and judge_cost_usd.
+EXAMPLE_QUALITY_METRICS = {
+    "day": "2026-11-24", "errors": 0, "requests": 61, "anomalies": [], "judge_model": "mistral-large-latest",
+    "traffic_judged": 59, "traffic_cost_usd": 0.08277, "feedback_negative": 0, "feedback_positive": 0,
+    "traffic_relevance": 0.9576271186440678, "answer_ready_p50_ms": 6371.0, "answer_ready_p95_ms": 9011.0,
+    "traffic_faithfulness": 0.940677966101695, "traffic_judge_errors": 2,
+    "traffic_retrieval_cost_usd": 0.048085, "average_cost_per_request_usd": 0.002145,
+}
 EXAMPLE_LLM_BATCH = {
     "event": "llm_batch", "phase": "nuit", "job_id": "e6969022-d7cf-4d99-bd3b-3af7eb7e24ea",
     "status": "SUCCESS", "requested": 30, "received": 30, "failed": 0,
     "sent_at": "2026-11-27T22:30:10+01:00", "received_at": "2026-11-27T22:30:43+01:00",
-    "sent_clock_s": 81010, "received_clock_s": 81043, "duration_s": 33,
+    "sent_clock_s": 81010, "received_clock_s": 81043, "duration_s": 33, "model": "mistral-large-4",
+    "prompt_tokens": 16991, "cached_tokens": 0, "completion_tokens": 18052, "reasoning_tokens": 17376,
+    "cost_usd": 0.024901,
 }
 
 
@@ -855,6 +1023,9 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
         "`message_id` ni durées p50/p95 ; `status` reste 200, car la réponse en streaming était déjà "
         "partie. `action` : `answer` ou `abstain` (la base n'a pas la réponse, compté dans « Abstentions »). Les trois durées "
         "(`rag_ttft_ms`, `rag_answer_ready_ms`, `rag_completed_ms`) alimentent les panneaux p50/p95. "
+        "`rag_cost_usd` : prix estimé de la question (appels LLM, outils, embedding et rerank, aux tarifs "
+        "de `llm_providers.py`), dont `rag_retrieval_cost_usd` pour l'embedding et le rerank ; présent aussi "
+        "en échec, sur ce qui a été dépensé (champs ajoutés le 29 novembre 2026, absents des exemples). "
         "`trace_id` ouvre la "
         "trace dans Phoenix. `client` : hash de l'IP, jamais l'IP elle-même.",
         14,
@@ -864,7 +1035,9 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
         "par le juge LLM (Mistral Large, en batch) les réponses de la veille, celles du site comme celles "
         "du trafic simulé. Le rapport est enregistré dans la table `monitoring.reports` ; le panneau le lit "
         "par l'API publique `/api/monitoring/history` (champs `traffic_faithfulness` et `traffic_relevance`). "
-        f"Rapport par e-mail, tâche suivie par {_healthcheck('quality')}.\n"
+        f"E-mail seulement en cas d'anomalie, tâche suivie par {_healthcheck('quality')}. "
+        "Exemple (JSON stocké dans la colonne `metrics` de `monitoring.reports`, un rapport par jour) :\n"
+        f"{_log_example(EXAMPLE_QUALITY_METRICS)}"
         "- **Fidélité ou pertinence ?** Le juge compare chaque réponse à deux choses. **Fidélité** "
         "(`traffic_faithfulness`) : aux sources. La réponse ne dit-elle que ce que contiennent les extraits "
         "de vidéos ? Elle repère les inventions. **Pertinence** (`traffic_relevance`) : à la question. La "
@@ -875,7 +1048,7 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
         "pour la fidélité ; la pertinence n'a pas d'objectif.\n"
         "- **Sans le canari** : ses 84 questions du samedi ne sont pas comptées ici.\n"
         f"- Notes et explications du juge : projet `rag-ionis` dans {PHOENIX_LINK}.",
-        6,
+        9,
     ),
     "Disponibilité": (
         "- **Docker → log du serveur.** Docker lance le healthcheck de Postgres, de l'API et de Phoenix "
@@ -946,10 +1119,12 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
         "- **Simulateur de trafic** : à 22 h 30, un batch Mistral écrit les 30 questions du lendemain "
         "(une par conversation simulée), posées au RAG de 8 h à 12 h ; à 12 h 30, un second batch écrit "
         "une relance par conversation (30 au plus), envoyées de 16 h à 20 h.\n"
-        "- **Batchs → log du serveur.** Toutes les 15 min, `rag-ionis-llm-batches` relève l'état des "
-        "batchs sur l'API Mistral et écrit une ligne JSON par batch ; les panneaux lisent `requested`, "
-        "`received`, `sent_clock_s` et `received_clock_s` selon `phase` (`nuit` ou `jour`). "
-        "[Console Mistral](https://console.mistral.ai/). Exemple (log au format JSONL) :\n"
+        "- **Batchs → pas un log.** Toutes les 15 min, `rag-ionis-llm-batches` relève les batchs finis sur "
+        "l'API Mistral, additionne les tokens de leur fichier de sortie et enregistre un rapport par batch "
+        "dans la table `monitoring.reports` (`kind` = `llm_batch`) ; les panneaux le lisent par l'API "
+        "publique `/api/monitoring/history` (séries `llm_batches.nuit` et `llm_batches.jour`), comme le "
+        "juge. [Console Mistral](https://console.mistral.ai/). Exemple (JSON stocké dans la colonne "
+        "`metrics` de `monitoring.reports`, un rapport par batch) :\n"
         f"{_log_example(EXAMPLE_LLM_BATCH)}",
         5,
     ),
@@ -966,6 +1141,8 @@ ALERTS_MARKDOWN = f"""Toutes les alertes arrivent par e-mail.
 | | aucun log des tâches systemd depuis 26 h |
 | | Postgres, l'API ou Phoenix en échec de healthcheck 5 min sur les 10 dernières |
 | **VPS** | une tâche systemd échoue : l'e-mail contient la fin de son journal |
+| | le rapport qualité (chaque jour) ou le test de restauration (lundi) signale une anomalie : \
+l'e-mail contient le rapport. Un rapport sans anomalie n'envoie rien. |
 | **Healthchecks.io** | une des 5 tâches surveillées ne s'est pas signalée à l'heure prévue (absente ou en retard) |
 | **Upptime** | site lent ou inaccessible depuis Internet |
 | **Beszel** | VPS injoignable ou saturé (CPU, RAM, disque) |
@@ -1005,6 +1182,13 @@ PANEL_DESCRIPTIONS = {
         "l'utilisateur voit un message d'erreur au lieu d'une réponse (Mistral en panne ou à court de "
         "crédit, base injoignable, bug). Absentes de « Codes HTTP ≥ 400 » puisque le statut reste 200. "
         "Rouge dès 1.",
+    ),
+    "Prix moyen par question": _tip(
+        "moyenne de `rag_cost_usd` des lignes `rag_answered` et `rag_failed`, sur la période choisie "
+        "(champ lu dans le JSON ; absent des lignes d'avant le 29 novembre 2026).",
+        "prix estimé d'une question : tous ses appels LLM, outils, embedding et rerank, aux tarifs de "
+        "`llm_providers.py` (cache à son propre tarif). Une question en échec compte ce qu'elle a dépensé. "
+        "Trafic simulé compris. C'est une estimation : la facture fait foi.",
     ),
     "Premier token p50": _tip(
         "`rag_ttft_ms` des lignes `rag_answered`, médiane.",
@@ -1130,6 +1314,13 @@ PANEL_DESCRIPTIONS = {
         "zone rouge marque l'objectif de 80 % de fidélité ; sur le trafic, aucun rapport ne passe en "
         "rouge pour autant.",
     ),
+    JUDGE_PRICE_TITLE: _tip(
+        "`judge_cost_usd` du dernier rapport qualité (série `traffic_faithfulness`), enregistré dans "
+        "`monitoring.reports`. `quality.py` additionne les tokens du fichier de sortie du batch du juge.",
+        "prix Mistral Large aux tarifs de `llm_providers.py` (0,70 $ en entrée, 2,10 $ en sortie par "
+        "million de tokens, 0,07 $ en cache) avec la remise de 50 % des batchs. Le samedi, il "
+        "inclut le jugement du canari, envoyé dans le même batch. C'est une estimation : la facture fait foi.",
+    ),
     "Recall : dernier canari et semaine précédente": _tip(
         "`canary_comparison.recall` (champs `current` et `previous`).",
         "recall = part des vidéos (et des extraits) attendus que la recherche a retrouvés, en moyenne "
@@ -1149,38 +1340,76 @@ PANEL_DESCRIPTIONS = {
         "80 % de fidélité (zone rouge), le rapport du samedi passe en rouge.",
     ),
     "Batch de nuit : questions demandées et reçues": _tip(
-        "`requested` et `received` des lignes où `phase` = `nuit`, un point par jour.",
+        "`requested` et `received` de la série `llm_batches.nuit`, un point par batch.",
         "demandées : requêtes envoyées. Reçues : réponses réussies. Un écart veut dire des questions "
         "simulées perdues pour le lendemain.",
     ),
     "Batch de nuit : heure d'envoi et de réception": _tip(
-        "`sent_clock_s` et `received_clock_s` des lignes où `phase` = `nuit`, un point par jour.",
+        "`sent_clock_s` et `received_clock_s` de la série `llm_batches.nuit`, un point par batch.",
         "heure de Paris de la soumission à Mistral et de la fin du batch.",
     ),
+    "Batch de nuit : prix estimé du dernier batch": _tip(
+        "`cost_usd` du dernier batch de la série `llm_batches.nuit`. Le script additionne les "
+        "tokens du fichier de sortie du batch (`prompt_tokens`, `cached_tokens`, `completion_tokens`).",
+        "prix Mistral Large 4 (0,70 $ en entrée, 0,07 $ en cache, 2,10 $ en sortie par million de "
+        "tokens) avec la remise de 50 % des batchs. Les tokens de raisonnement sont comptés en sortie. "
+        "C'est une estimation : la facture fait foi.",
+    ),
     "Batch de jour : questions demandées et reçues": _tip(
-        "`requested` et `received` des lignes où `phase` = `jour`, un point par jour.",
+        "`requested` et `received` de la série `llm_batches.jour`, un point par batch.",
         "demandées : requêtes envoyées. Reçues : réponses réussies. Un écart veut dire des relances "
         "perdues.",
     ),
     "Batch de jour : heure d'envoi et de réception": _tip(
-        "`sent_clock_s` et `received_clock_s` des lignes où `phase` = `jour`, un point par jour.",
+        "`sent_clock_s` et `received_clock_s` de la série `llm_batches.jour`, un point par batch.",
         "heure de Paris de la soumission et de la fin. Un batch fini après 16 h arrive trop tard : le "
         "simulateur lit le résultat à 16 h.",
+    ),
+    "Batch de jour : prix estimé du dernier batch": _tip(
+        "`cost_usd` du dernier batch de la série `llm_batches.jour`. Le script additionne les "
+        "tokens du fichier de sortie du batch (`prompt_tokens`, `cached_tokens`, `completion_tokens`).",
+        "prix Mistral Large 4 (0,70 $ en entrée, 0,07 $ en cache, 2,10 $ en sortie par million de "
+        "tokens) avec la remise de 50 % des batchs. Les tokens de raisonnement sont comptés en sortie. "
+        "C'est une estimation : la facture fait foi.",
+    ),
+    JUDGE_TRAFFIC_PROMPT_TITLE: _tip(
+        "`JUDGE_SYSTEM_PROMPT` et `DEFAULT_JUDGE_MODEL` de "
+        "`interface/monitoring/quality.py`, lus dans le code à chaque génération du dashboard.",
+        "ce que Mistral reçoit pour noter chaque réponse du RAG de la veille : le message envoyé au LLM "
+        "qui a répondu, puis sa réponse. Il renvoie la fidélité, la pertinence et une explication ; "
+        "la fidélité donne la courbe ci-dessus. La réponse affichée est un vrai jugement, recopié à la main.",
+    ),
+    JUDGE_CANARY_PROMPT_TITLE: _tip(
+        "le même prompt que le trafic réel : `JUDGE_SYSTEM_PROMPT` de `interface/monitoring/quality.py`.",
+        "le juge note les réponses du RAG aux questions du jeu de référence, posées chaque samedi. "
+        "La réponse affichée est un vrai jugement d'un canari, recopié à la main.",
     ),
     NIGHT_PROMPT_TITLE: _tip(
         "`SYSTEM_PROMPT` et `MODEL` de `utils/model_embedding/generate_synthetic_questions.py`, lus dans "
         "le code à chaque génération du dashboard.",
         "ce que Mistral reçoit pour écrire chaque question du lendemain : le prompt système, puis le titre "
-        "et les passages d'une vidéo tirée au sort. Il renvoie une seule question, en texte brut.",
+        "et les passages d'une vidéo tirée au sort. Il renvoie une seule question, en texte brut. La réponse affichée est une vraie "
+        "question d'un batch passé, recopiée à la main.",
     ),
     DAY_PROMPT_TITLE: _tip(
         "`FOLLOWUP_PROMPT` de `utils/model_embedding/simulate_rag_users.py`, lu dans le code à chaque "
         "génération du dashboard.",
         "ce que Mistral reçoit pour écrire la relance d'une conversation : la question du matin, les "
         "passages envoyés par le RAG et sa réponse. Il renvoie {\"question\": \"…\"}, ou null si "
-        "l'utilisateur simulé s'arrête là.",
+        "l'utilisateur simulé s'arrête là. La réponse affichée est une vraie relance, recopiée à la main.",
     ),
 }
+
+
+def _price_per_question_stat(uid: str) -> dict:
+    """Mean `rag_cost_usd` of the questions (answered or failed) over the chosen period."""
+    priced = (
+        f'{API} | rag_event=~"rag_answered|rag_failed" | json cost="rag_cost_usd" '
+        '| __error__="" | unwrap cost'
+    )
+    panel = _value_stat(uid, "Prix moyen par question", f"avg_over_time({priced} [$__range]) by ()", "currencyUSD")
+    panel["fieldConfig"]["defaults"]["decimals"] = 4
+    return panel
 
 
 def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
@@ -1201,6 +1430,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _stat(loki_uid, "Questions en échec", f'sum(count_over_time({API} | rag_event="rag_failed" [$__range]))', 4, red_above=1),
         # `action` is not extracted by Alloy: the query parses it from the JSON line.
         _stat(loki_uid, "Abstentions", f'sum(count_over_time({answered} | json action="action" | action="abstain" [$__range]))', 8),
+        _price_per_question_stat(loki_uid),
         _stat(loki_uid, "Premier token p50", f"quantile_over_time(0.5, {first} [$__range]) by ()", 0, unit="ms"),
         _stat(loki_uid, "Premier token p95", f"quantile_over_time(0.95, {first} [$__range]) by ()", 4, unit="ms"),
         _stat(loki_uid, "Réponse prête p50", f"quantile_over_time(0.5, {ready} [$__range]) by ()", 8, unit="ms"),
@@ -1211,9 +1441,6 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         _upptime_last_check(loki_uid),
         *_backup_panels(loki_uid),
         *_content_update_panels(loki_uid),
-        *_batch_panels(loki_uid, "nuit", "Batch de nuit"),
-        *_batch_panels(loki_uid, "jour", "Batch de jour"),
-        *_batch_prompt_panels(),
         _timeseries(
             "Questions par heure",
             {"x": 0, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
@@ -1249,6 +1476,15 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
     ]
     if infinity_uid:
         panels.append(_upptime_panel(infinity_uid, top + 4))
+        # The judge's prompt explains the Qualité and Canari curves, shown only with Infinity.
+        panels += _judge_prompt_panels()
+        panels.append(
+            _history_price_stat(infinity_uid, JUDGE_PRICE_TITLE, "traffic_faithfulness", "judge_cost_usd")
+        )
+        # The LLM batches row: the simulator's llm_batch reports, then the prompts they explain.
+        panels += _batch_panels(infinity_uid, "nuit", "Batch de nuit")
+        panels += _batch_panels(infinity_uid, "jour", "Batch de jour")
+        panels += _batch_prompt_panels()
         panels += [
             _canary_comparison_panel(infinity_uid, "Recall : dernier canari et semaine précédente", "recall"),
             _canary_comparison_panel(infinity_uid, "LLM juge : dernier canari et semaine précédente", "judge"),
@@ -1291,9 +1527,10 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
 # y is relative to the top of the row; the row bars themselves are added by _group_in_rows.
 DASHBOARD_ROWS = [
     ("Trafic et latence", True, [
-        ("Questions répondues", 0, 0, 8, 4),
-        ("Abstentions", 8, 0, 8, 4),
-        ("Questions en échec", 16, 0, 8, 4),
+        ("Questions répondues", 0, 0, 6, 4),
+        ("Abstentions", 6, 0, 6, 4),
+        ("Questions en échec", 12, 0, 6, 4),
+        ("Prix moyen par question", 18, 0, 6, 4),
         # The three timings of one answer, left to right in the order they happen.
         ("Premier token p50", 0, 4, 4, 4),
         ("Premier token p95", 4, 4, 4, 4),
@@ -1311,7 +1548,9 @@ DASHBOARD_ROWS = [
         ("Dernier check Upptime", 21, 0, 3, HEALTH_ROW_HEIGHT),
     ]),
     ("Qualité", True, [
-        ("LLM juge : trafic réel (seuil 80 %)", 0, 0, 24, 8),
+        ("LLM juge : trafic réel (seuil 80 %)", 0, 0, 20, 8),
+        (JUDGE_PRICE_TITLE, 20, 0, 4, 8),
+        (JUDGE_TRAFFIC_PROMPT_TITLE, 0, 8, 24, 10),
     ]),
     ("Sauvegarde", True, [
         ("Dernière sauvegarde réussie", 0, 0, 4, 4),
@@ -1337,16 +1576,19 @@ DASHBOARD_ROWS = [
         ("Recall : dernier canari et semaine précédente", 0, 0, 12, 8),
         ("LLM juge : dernier canari et semaine précédente", 12, 0, 12, 8),
         (CANARY_HISTORY_TITLE, 0, 8, 24, 8),
+        (JUDGE_CANARY_PROMPT_TITLE, 0, 16, 24, 10),
     ]),
     # Grafana rows cannot nest: the night and day batches are the two lines of this row.
     ("LLM batches", True, [
-        ("Batch de nuit : questions demandées et reçues", 0, 0, 12, 7),
-        ("Batch de nuit : heure d'envoi et de réception", 12, 0, 12, 7),
-        ("Batch de jour : questions demandées et reçues", 0, 7, 12, 7),
-        ("Batch de jour : heure d'envoi et de réception", 12, 7, 12, 7),
-        # Full width: the code editor does not wrap, half a row would scroll sideways.
-        (NIGHT_PROMPT_TITLE, 0, 14, 24, 9),
-        (DAY_PROMPT_TITLE, 0, 23, 24, 8),
+        ("Batch de nuit : questions demandées et reçues", 0, 0, 10, 7),
+        ("Batch de nuit : heure d'envoi et de réception", 10, 0, 10, 7),
+        ("Batch de nuit : prix estimé du dernier batch", 20, 0, 4, 7),
+        ("Batch de jour : questions demandées et reçues", 0, 7, 10, 7),
+        ("Batch de jour : heure d'envoi et de réception", 10, 7, 10, 7),
+        ("Batch de jour : prix estimé du dernier batch", 20, 7, 4, 7),
+        # Side by side: the panels wrap long lines, so half a row does not scroll sideways.
+        (NIGHT_PROMPT_TITLE, 0, 14, 12, 8),
+        (DAY_PROMPT_TITLE, 12, 14, 12, 8),
     ]),
     ("Alertes", True, [("Alertes", 0, 0, 24, ALERTS_HEIGHT)]),
 ]

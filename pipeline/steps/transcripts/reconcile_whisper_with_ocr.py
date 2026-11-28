@@ -172,13 +172,6 @@ def luna_request(
                 ),
             },
         ],
-        # Le budget de sortie inclut aussi les tokens de raisonnement du modele.
-        # Une marge basee uniquement sur la taille du transcript visible peut donc
-        # tronquer un JSON pourtant court, surtout avec Luna.
-        "max_output_tokens": min(
-            32768,
-            max(8192, sum(len(str(item["text"])) for item in whisper_segments) * 2),
-        ),
         "text": {
             "format": {
                 "type": "json_schema",

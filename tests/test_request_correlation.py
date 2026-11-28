@@ -55,6 +55,37 @@ class RunRagDetailsTest(unittest.TestCase):
         self.assertEqual((details["conversation_id"], details["message_id"]), (12, 34))
         self.assertIn("rag_completed_ms", details)
 
+    @staticmethod
+    def spend(failure: Exception | None = None):
+        """An execute_rag that makes one priced LLM call and one rerank, then answers or fails."""
+        from interface.backend import llm_providers
+
+        def run(*args, **kwargs):
+            totals = llm_providers._ACTIVE_LLM_COST_TOTALS.get()
+            totals.prompt_usd += 0.001
+            totals.completion_usd += 0.0005
+            totals.retrieval_usd += 0.002
+            totals.priced_calls += 2
+            if failure is not None:
+                raise failure
+            return fake_response()
+
+        return run
+
+    def test_answer_line_carries_the_cost_of_the_question(self) -> None:
+        details = self.run_rag_with_details(side_effect=self.spend())
+
+        self.assertEqual(
+            {key: details[key] for key in ("rag_cost_usd", "rag_retrieval_cost_usd", "rag_priced_calls")},
+            {"rag_cost_usd": 0.0035, "rag_retrieval_cost_usd": 0.002, "rag_priced_calls": 2},
+        )
+
+    def test_failed_question_still_reports_what_it_spent(self) -> None:
+        details = self.run_rag_with_details(side_effect=self.spend(RuntimeError("Mistral indisponible")))
+
+        self.assertEqual(details["rag_event"], "rag_failed")
+        self.assertEqual(details["rag_cost_usd"], 0.0035)
+
     def test_failure_fills_trace_and_error(self) -> None:
         details = self.run_rag_with_details(side_effect=RuntimeError("Mistral indisponible"))
 

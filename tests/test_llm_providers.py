@@ -244,6 +244,64 @@ class LlmProviderTests(unittest.TestCase):
         self.assertAlmostEqual(totals.tools_usd, 0.1004902)
         self.assertAlmostEqual(totals.total_usd, attributes["llm.cost.total"])
 
+    def test_cached_input_is_priced_at_the_cached_rate(self) -> None:
+        operation = MagicMock()
+        usage = {
+            "prompt_tokens": 1_000_000, "completion_tokens": 100_000,
+            "prompt_tokens_details": {"cached_tokens": 400_000},
+            "completion_tokens_details": {"reasoning_tokens": 90_000},
+        }
+        with patch.dict(os.environ, {llm_providers.LLM_COST_RATES_ENV: ""}), \
+                llm_providers.track_llm_costs() as totals:
+            llm_providers.add_llm_usage_attributes(operation, SimpleNamespace(usage=usage), model="mistral-large-4")
+
+        attributes = self.span_attributes(operation)
+        # 600k input × 0.70 + 400k cached × 0.07, per million.
+        self.assertAlmostEqual(attributes["llm.cost.prompt"], 0.42 + 0.028)
+        self.assertAlmostEqual(attributes["llm.cost.completion"], 0.21)
+        self.assertEqual(attributes["llm.token_count.prompt_details.cache_read"], 400_000)
+        self.assertEqual(attributes["llm.token_count.completion_details.reasoning"], 90_000)
+        self.assertEqual((totals.priced_calls, totals.unpriced_calls), (1, 0))
+
+    def test_a_model_without_a_cached_rate_prices_cached_tokens_as_input(self) -> None:
+        with patch.dict(os.environ, {llm_providers.LLM_COST_RATES_ENV: ""}):
+            cost = llm_providers.estimated_llm_cost_usd(
+                "deepseek-v4-1-flash-1017", 1_000_000, 0, cached_tokens=400_000
+            )
+            overridden = None
+        with patch.dict(os.environ, {llm_providers.LLM_COST_RATES_ENV: json.dumps(
+            {"deepseek-v4-1-flash-1017": {"prompt": 0.30, "completion": 1.20, "cached": 0.03}}
+        )}):
+            overridden = llm_providers.estimated_llm_cost_usd(
+                "deepseek-v4-1-flash-1017", 1_000_000, 0, cached_tokens=400_000
+            )
+
+        self.assertAlmostEqual(cost[0], 0.30)
+        self.assertAlmostEqual(overridden[0], 0.6 * 0.30 + 0.4 * 0.03)
+
+    def test_a_model_without_tariff_is_counted_as_unpriced(self) -> None:
+        operation = MagicMock()
+        usage = {"prompt_tokens": 1000, "completion_tokens": 100}
+        with llm_providers.track_llm_costs() as totals:
+            llm_providers.add_llm_usage_attributes(operation, SimpleNamespace(usage=usage), model="modele-inconnu")
+
+        attributes = self.span_attributes(operation)
+        self.assertTrue(attributes["llm.cost.unpriced"])
+        self.assertNotIn("llm.cost.total", attributes)
+        self.assertEqual((totals.priced_calls, totals.unpriced_calls, totals.total_usd), (0, 1, 0.0))
+
+    def test_a_question_inside_a_canary_run_adds_its_cost_to_both(self) -> None:
+        with llm_providers.track_llm_costs() as canary:
+            with llm_providers.track_llm_costs() as question:
+                llm_providers._ACTIVE_LLM_COST_TOTALS.get().prompt_usd += 0.01
+                llm_providers._ACTIVE_LLM_COST_TOTALS.get().priced_calls += 1
+            self.assertIs(llm_providers._ACTIVE_LLM_COST_TOTALS.get(), canary)
+
+        self.assertAlmostEqual(question.total_usd, 0.01)
+        self.assertAlmostEqual(canary.total_usd, 0.01)
+        self.assertEqual(canary.priced_calls, 1)
+        self.assertIsNone(llm_providers._ACTIVE_LLM_COST_TOTALS.get())
+
     def span_attributes(self, operation: MagicMock) -> dict:
         return {item.args[0]: item.args[1] for item in operation.set_attribute.call_args_list}
 

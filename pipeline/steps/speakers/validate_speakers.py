@@ -27,7 +27,6 @@ BATCH_STATE_NAME = "speaker_validation_batch_state.json"
 BATCH_INPUT_NAME = "speaker_validation_batch_input.jsonl"
 BATCH_OUTPUT_NAME = "speaker_validation_batch_output.jsonl"
 BATCH_ERROR_NAME = "speaker_validation_batch_error.jsonl"
-MAX_OUTPUT_TOKENS = 2048
 MAX_LIVE_ATTEMPTS = 3
 SYSTEM_PROMPT = (
     "Tu verifies une liste de speakers detectes automatiquement dans une video. "
@@ -362,14 +361,12 @@ def build_response_request(
     body = {
         "model": model,
         "input": request_messages,
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
         "text": structured_output_config(),
     }
     request_log = {
         "model": model,
         "messages": request_messages,
         "api": "responses.create",
-        "max_output_tokens": MAX_OUTPUT_TOKENS,
         "text": body["text"],
     }
     return body, request_log
@@ -450,14 +447,12 @@ def ask_gpt(
         raise exhausted_response_error(failure_reason, diagnostics)
 
     request_log["api"] = "chat.completions.create"
-    request_log["max_completion_tokens"] = body["max_output_tokens"]
     diagnostics = None
     failure_reason = "Reponse OpenAI vide."
     for attempt in range(1, MAX_LIVE_ATTEMPTS + 1):
         response = client.chat.completions.create(
             model=model,
             messages=body["input"],
-            max_completion_tokens=body["max_output_tokens"],
         )
         choice = response.choices[0]
         answer = choice.message.content or ""

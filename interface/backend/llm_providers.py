@@ -33,11 +33,17 @@ DEFAULT_LLM_COST_RATES_USD_PER_MILLION: dict[str, tuple[float, float]] = {
     "mistral-medium-latest": (1.5, 7.5),
     # Alias of mistral-large-4 since November 2026.
     "mistral-large-latest": (0.70, 2.10),
-    # Price on docs.mistral.ai/models/mistral-large-4-0 (Nov. 2026); cached
-    # input tokens ($0.07) are not distinguished and are priced as input.
+    # Price on docs.mistral.ai/models/mistral-large-4-0 (Nov. 2026).
     "mistral-large-4": (0.70, 2.10),
     # Hosted by Mistral (docs.mistral.ai/models/deepseek-v4-flash-1017, public preview).
     "deepseek-v4-1-flash-1017": (0.30, 1.20),
+}
+# Cached input tokens, USD / million, where the provider lists a price. A model absent
+# here prices its cached tokens as ordinary input (DeepSeek V4.1 Flash: no cached price
+# on docs.mistral.ai, Nov. 2026). Overridable with a "cached" key in LLM_COST_RATES_ENV.
+DEFAULT_CACHED_INPUT_COST_RATES_USD_PER_MILLION: dict[str, float] = {
+    "mistral-large-latest": 0.07,
+    "mistral-large-4": 0.07,
 }
 EMBEDDING_COST_ENV = "RAG_EMBEDDING_COST_USD_PER_MILLION"
 RERANK_COST_ENV = "RAG_RERANK_COST_USD_PER_SEARCH"
@@ -124,6 +130,8 @@ class LLMCostTotals:
     # Question embedding and rerank, billed outside the LLM calls.
     retrieval_usd: float = 0.0
     priced_calls: int = 0
+    # LLM calls whose model has no tariff: their cost is missing from the totals.
+    unpriced_calls: int = 0
 
     @property
     def total_usd(self) -> float:
@@ -137,13 +145,24 @@ _ACTIVE_LLM_COST_TOTALS: ContextVar[LLMCostTotals | None] = ContextVar(
 
 @contextmanager
 def track_llm_costs() -> Iterator[LLMCostTotals]:
-    """Collect the priced LLM calls issued within one request or experiment run."""
+    """Collect the priced LLM calls issued within one request or experiment run.
+
+    Nestable: an inner block (one question) also adds its costs to the outer one
+    (the canary run that asked it) when it ends."""
+    parent = _ACTIVE_LLM_COST_TOTALS.get()
     totals = LLMCostTotals()
     token = _ACTIVE_LLM_COST_TOTALS.set(totals)
     try:
         yield totals
     finally:
         _ACTIVE_LLM_COST_TOTALS.reset(token)
+        if parent is not None:
+            parent.prompt_usd += totals.prompt_usd
+            parent.completion_usd += totals.completion_usd
+            parent.tools_usd += totals.tools_usd
+            parent.retrieval_usd += totals.retrieval_usd
+            parent.priced_calls += totals.priced_calls
+            parent.unpriced_calls += totals.unpriced_calls
 
 
 def configured_request_timeout_seconds() -> float:
@@ -417,6 +436,15 @@ def add_llm_usage_attributes(
         completion_tokens,
     )
     operation.set_attribute("llm.token_count.total", usage_value(usage, "total_tokens"))
+    cached_tokens = usage_detail(usage, ("prompt_tokens_details", "input_tokens_details"), "cached_tokens")
+    if cached_tokens:
+        operation.set_attribute("llm.token_count.prompt_details.cache_read", cached_tokens)
+    # Reasoning is part of completion_tokens (Mistral, OpenAI): recorded, not priced twice.
+    reasoning_tokens = usage_detail(
+        usage, ("completion_tokens_details", "output_tokens_details"), "reasoning_tokens"
+    )
+    if reasoning_tokens:
+        operation.set_attribute("llm.token_count.completion_details.reasoning", reasoning_tokens)
     # Mistral connectors (web search): the fetched pages are reported as
     # connector_tokens, outside prompt_tokens, and each search is billed per call.
     connector_tokens = usage_value(usage, "connector_tokens") or 0
@@ -425,8 +453,13 @@ def add_llm_usage_attributes(
         operation.set_attribute("llm.token_count.connector", connector_tokens)
     if web_search_calls:
         operation.set_attribute("llm.web_search.calls", web_search_calls)
-    costs = estimated_llm_cost_usd(model, prompt_tokens, completion_tokens)
-    if costs is not None:
+    costs = estimated_llm_cost_usd(model, prompt_tokens, completion_tokens, cached_tokens=cached_tokens)
+    if costs is None:
+        operation.set_attribute("llm.cost.unpriced", True)
+        totals = _ACTIVE_LLM_COST_TOTALS.get()
+        if totals is not None:
+            totals.unpriced_calls += 1
+    else:
         prompt_cost, completion_cost = costs
         connector_cost = (estimated_llm_cost_usd(model, connector_tokens, 0) or (0.0, 0.0))[0]
         web_search_cost = web_search_calls * configured_web_search_cost_usd()
@@ -533,15 +566,44 @@ def estimated_llm_cost_usd(
     model: str | None,
     prompt_tokens: int | None,
     completion_tokens: int | None,
+    *,
+    cached_tokens: int | None = None,
 ) -> tuple[float, float] | None:
-    """Estimate input/output cost from provider usage and configured tariffs."""
+    """Estimate input/output cost from provider usage and configured tariffs.
+
+    `cached_tokens` (part of prompt_tokens) are priced at the model's cached-input rate
+    when it has one, as ordinary input otherwise."""
     if not model or prompt_tokens is None or completion_tokens is None:
         return None
     rates = configured_llm_cost_rates().get(model)
     if rates is None:
         return None
     prompt_rate, completion_rate = rates
-    return (prompt_tokens * prompt_rate / 1_000_000, completion_tokens * completion_rate / 1_000_000)
+    cached = min(max(cached_tokens or 0, 0), prompt_tokens)
+    cached_rate = configured_cached_input_cost_rates().get(model, prompt_rate)
+    prompt_cost = ((prompt_tokens - cached) * prompt_rate + cached * cached_rate) / 1_000_000
+    return (prompt_cost, completion_tokens * completion_rate / 1_000_000)
+
+
+def configured_cached_input_cost_rates() -> dict[str, float]:
+    """Per-model cached-input USD rates per million tokens, with LLM_COST_RATES_ENV's "cached" keys."""
+    rates = dict(DEFAULT_CACHED_INPUT_COST_RATES_USD_PER_MILLION)
+    try:
+        overrides = json.loads(os.getenv(LLM_COST_RATES_ENV, "").strip() or "{}")
+    except json.JSONDecodeError:
+        return rates
+    if not isinstance(overrides, dict):
+        return rates
+    for model, value in overrides.items():
+        if not isinstance(value, dict) or "cached" not in value:
+            continue
+        try:
+            cached_rate = float(value["cached"])
+        except (TypeError, ValueError):
+            continue
+        if cached_rate >= 0:
+            rates[str(model).strip()] = cached_rate
+    return rates
 
 
 def usage_from_response(response: Any) -> Any:
@@ -567,6 +629,17 @@ def usage_from_response(response: Any) -> Any:
     if isinstance(response, dict):
         return response.get("usage") or response.get("usage_metadata") or {}
     return {}
+
+
+def usage_detail(usage: Any, containers: tuple[str, ...], name: str) -> int | None:
+    """A token count nested in a usage detail object (e.g. prompt_tokens_details.cached_tokens)."""
+    for container in containers:
+        details = usage.get(container) if isinstance(usage, dict) else getattr(usage, container, None)
+        if details is not None:
+            value = usage_value(details, name)
+            if value is not None:
+                return value
+    return None
 
 
 def usage_value(usage: Any, *names: str) -> int | None:
@@ -1019,6 +1092,15 @@ def call_google(
                 "llm.token_count.total",
                 getattr(usage, "total_token_count", None),
             )
+            thoughts = getattr(usage, "thoughts_token_count", None)
+            if isinstance(thoughts, int) and thoughts:
+                # Billed as output by Google, outside candidates_token_count.
+                operation.set_attribute("llm.token_count.completion_details.reasoning", thoughts)
+            # No Gemini tariff (nor its priority tier) in the table: counted, not priced at $0.
+            operation.set_attribute("llm.cost.unpriced", True)
+            totals = _ACTIVE_LLM_COST_TOTALS.get()
+            if totals is not None:
+                totals.unpriced_calls += 1
     except Exception as exc:
         raise LLMProviderError("google", str(exc)) from exc
     payload = response.model_dump(mode="json") if hasattr(response, "model_dump") else {"content": output_text}

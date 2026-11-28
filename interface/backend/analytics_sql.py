@@ -524,7 +524,6 @@ def run_analytics_text_to_sql(
             response = client.responses.create(
                 model=model,
                 input=messages,
-                max_output_tokens=2_000,
                 response_schema=ANALYTICS_SQL_RESPONSE_SCHEMA,
             )
             add_llm_usage_attributes(generation_span, response, model=model)

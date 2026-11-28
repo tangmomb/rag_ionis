@@ -39,7 +39,9 @@ from interface.backend.orchestration_graph import RAG_ORCHESTRATION_GRAPH
 from interface.backend.llm_providers import (
     LLM_MODEL_CATALOG,
     LLMProviderError,
+    LLMCostTotals,
     provider_for_model,
+    track_llm_costs,
 )
 from interface.backend.request_context import current_request_id, record_request_details
 from interface.backend.schemas import ChunkSource, RagRequest, RagResponse
@@ -428,8 +430,37 @@ def execute_rag(
     )
 
 
+def cost_fields(costs: LLMCostTotals) -> dict[str, float | int]:
+    """Estimated price of one question: every priced call it made (LLM, tools, embedding, rerank)."""
+    return {
+        "rag_cost_usd": round(costs.total_usd, 6),
+        "rag_retrieval_cost_usd": round(costs.retrieval_usd, 6),
+        "rag_priced_calls": costs.priced_calls,
+        # Calls whose model has no tariff: rag_cost_usd leaves them out.
+        "rag_unpriced_calls": costs.unpriced_calls,
+    }
+
+
 def run_rag(
     payload: RagRequest,
+    *,
+    stream_callback: Callable[[str], None] | None = None,
+    stage_callback: Callable[[str, str], None] | None = None,
+    response_ready_callback: Callable[[RagResponse], None] | None = None,
+) -> RagResponse:
+    with track_llm_costs() as costs:
+        return _run_rag(
+            payload,
+            costs,
+            stream_callback=stream_callback,
+            stage_callback=stage_callback,
+            response_ready_callback=response_ready_callback,
+        )
+
+
+def _run_rag(
+    payload: RagRequest,
+    costs: LLMCostTotals,
     *,
     stream_callback: Callable[[str], None] | None = None,
     stage_callback: Callable[[str, str], None] | None = None,
@@ -492,12 +523,15 @@ def run_rag(
                 response_ready_callback=instrumented_response_ready_callback,
             )
         except Exception as exc:
+            request_span.set_attribute("rag.cost_usd", round(costs.total_usd, 6))
             record_request_details(
                 "rag_failed",
                 trace_id=request_trace_id,
                 conversation_id=payload.conversationId,
                 error=f"{type(exc).__name__}: {exc}"[:500],
                 rag_failed_after_ms=round((time.perf_counter() - request_started_at) * 1_000),
+                # A failed question is billed for the calls made before the failure.
+                **cost_fields(costs),
             )
             raise
         latency_metrics["rag_completed_ms"] = round(
@@ -510,6 +544,7 @@ def run_rag(
         request_span.set_session_id(response.conversation_id)
         request_span.set_attribute("action", response.action)
         request_span.set_attribute("source_count", len(response.sources))
+        request_span.set_attribute("rag.cost_usd", round(costs.total_usd, 6))
         request_span.set_output(response.model_dump())
     record_trace_score_annotations(request_trace_id, latency_metrics)
     # Ties the HTTP request_id to the Phoenix trace and the stored message.
@@ -520,6 +555,7 @@ def run_rag(
         message_id=response.message_id,
         action=response.action,
         **latency_metrics,
+        **cost_fields(costs),
     )
     return response
 

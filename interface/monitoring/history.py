@@ -1,7 +1,8 @@
-"""Historique public du recall et de la fidélité, lu dans monitoring.reports.
+"""Historique public du recall, de la fidélité et des batchs LLM, lu dans monitoring.reports.
 
-Sert les courbes de la FAQ. Ne renvoie que des agrégats (dates, scores, statut,
-commit testé) : ni message, ni question, ni donnée d'utilisateur. Le résultat
+Sert les courbes de la FAQ et du dashboard Grafana. Ne renvoie que des agrégats
+(dates, scores, statut, commit testé, tokens et prix des batchs) : ni message,
+ni question, ni donnée d'utilisateur. Le résultat
 est gardé en mémoire quelques minutes, la table ne changeant qu'une fois par jour.
 """
 
@@ -21,6 +22,12 @@ CACHE_SECONDS = 300
 HISTORY_DAYS = 365
 _cache: dict[str, Any] = {"at": 0.0, "value": None}
 _lock = threading.Lock()
+# Fields of an llm_batch report served to Grafana, one series per phase of the simulator.
+LLM_BATCH_PHASES = ("nuit", "jour")
+LLM_BATCH_NUMBERS = (
+    "requested", "received", "failed", "sent_clock_s", "received_clock_s", "duration_s",
+    "prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens", "cost_usd",
+)
 
 
 def _number(value: Any) -> float | None:
@@ -40,9 +47,20 @@ def history_from_rows(rows: list[tuple[Any, str, str, dict[str, Any]]]) -> dict[
     recall: list[dict[str, Any]] = []
     faithfulness: list[dict[str, Any]] = []
     traffic_faithfulness: list[dict[str, Any]] = []
+    llm_batches: dict[str, list[dict[str, Any]]] = {phase: [] for phase in LLM_BATCH_PHASES}
     for created_at, kind, status, metrics in rows:
         metrics = metrics or {}
-        if kind in {"recall", "recall_gate"} and status != "failed":
+        if kind == "llm_batch" and metrics.get("phase") in llm_batches:
+            llm_batches[metrics["phase"]].append(
+                {
+                    # When the batch ended (the report is written up to 15 min later).
+                    "at": metrics.get("received_at") or created_at.isoformat(),
+                    "status": status,
+                    "model": metrics.get("model"),
+                    **{name: _number(metrics.get(name)) for name in LLM_BATCH_NUMBERS},
+                }
+            )
+        elif kind in {"recall", "recall_gate"} and status != "failed":
             value = _number(metrics.get("video_recall"))
             if value is not None:
                 tag = str(metrics.get("image_tag") or "")
@@ -65,6 +83,8 @@ def history_from_rows(rows: list[tuple[Any, str, str, dict[str, Any]]]) -> dict[
                 "status": status,
                 "traffic_faithfulness": traffic,
                 "traffic_judged": metrics.get("traffic_judged"),
+                # The judge's own batch (traffic, plus the canary on Saturdays); absent before 2026-11-29.
+                "judge_cost_usd": _number(metrics.get("judge_cost_usd")),
             }
             if canary is not None:
                 faithfulness.append(
@@ -88,6 +108,7 @@ def history_from_rows(rows: list[tuple[Any, str, str, dict[str, Any]]]) -> dict[
         "faithfulness": faithfulness,
         "traffic_faithfulness": traffic_faithfulness,
         "canary_comparison": canary_comparison(faithfulness),
+        "llm_batches": llm_batches,
         "thresholds": {
             "recall": _threshold("GOLDEN_DATASET_MIN_RECALL", 0.80),
             "faithfulness": _threshold("QUALITY_MIN_FAITHFULNESS", 0.80),
@@ -147,7 +168,7 @@ def load_history() -> dict[str, Any]:
                 """
                 SELECT created_at, kind, status, metrics
                 FROM monitoring.reports
-                WHERE kind IN ('recall', 'recall_gate', 'quality')
+                WHERE kind IN ('recall', 'recall_gate', 'quality', 'llm_batch')
                   AND created_at >= now() - make_interval(days => %s)
                 ORDER BY created_at
                 """,

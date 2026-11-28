@@ -163,6 +163,33 @@ class TaskLogTests(unittest.TestCase):
             grafana.EXAMPLE_BACKUP_FAILED,
         )
 
+    @unittest.skipUnless(shutil.which("bash"), "bash absent")
+    def test_reports_are_emailed_only_on_an_anomaly(self) -> None:
+        text = (ROOT_DIR / "deploy" / "run-monitoring.sh").read_text(encoding="utf-8")
+        publish = "publish() {" + text.split("publish() {", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "record-report.sh").write_text("exit 0\n", encoding="utf-8")
+            mailer = root / "email.py"
+            mailer.write_text(
+                "import sys\nopen(sys.argv[0] + '.sent', 'a', encoding='utf-8').write(sys.argv[1] + '\\n')\n",
+                encoding="utf-8",
+            )
+            script = (
+                f"set -euo pipefail\nscript_dir='{root.as_posix()}'\nworkdir='{root.as_posix()}'\n"
+                f"email_script='{mailer.as_posix()}'\n"
+                + publish.replace("/usr/bin/python3", f"'{Path(sys.executable).as_posix()}'")
+                .replace("/usr/bin/bash", "bash")
+                + "publish quality ok '{}' 'Rapport sans souci'\n"
+                + "publish quality anomaly '{}' 'Fidélité basse'\n"
+                + "publish restore failed '{}' 'Restauration en échec'\n"
+            )
+            # The resolved path: on Windows, a bare "bash" can start WSL instead of Git Bash.
+            subprocess.run([shutil.which("bash"), "-c", script], check=True, capture_output=True)
+            sent = (root / "email.py.sent").read_text(encoding="utf-8").splitlines()
+
+        self.assertEqual(sent, ["[RAG IONIS] Fidélité basse", "[RAG IONIS] Restauration en échec"])
+
     def test_restore_writes_its_line_on_exit_whatever_the_result(self) -> None:
         script = ROOT_DIR / "deploy" / "run-monitoring.sh"
         text = script.read_text(encoding="utf-8")
@@ -306,6 +333,8 @@ class GrafanaTests(unittest.TestCase):
             ("history", "faithfulness"),
             ("history", "canary_comparison.recall"),
             ("history", "canary_comparison.judge"),
+            ("history", "llm_batches.nuit"),
+            ("history", "llm_batches.jour"),
             # Résumé public d'Upptime.
             ("summary.json", ""),
         })
@@ -374,6 +403,76 @@ class GrafanaTests(unittest.TestCase):
             ]
         )
         self.assertEqual((loki, infinity), ("logs", "inf"))
+
+
+class LlmBatchLogTests(unittest.TestCase):
+    batches = load(SYSTEMD_DIR / "rag-ionis-llm-batches.py")
+
+    def test_tokens_are_summed_over_the_output_file_and_priced_at_the_batch_rate(self) -> None:
+        def line(prompt: int, cached: int, completion: int, reasoning: int) -> str:
+            return json.dumps({"response": {"body": {"usage": {
+                "prompt_tokens": prompt, "completion_tokens": completion,
+                "prompt_tokens_details": {"cached_tokens": cached},
+                "completion_tokens_details": {"reasoning_tokens": reasoning},
+            }}}})
+
+        output = "\n".join([line(600_000, 100_000, 300_000, 250_000), line(400_000, 0, 200_000, 150_000)])
+        job = {"output_file": "out", "model": "mistral-large-4"}
+        with patch.object(self.batches, "get", return_value=output.encode()) as get:
+            usage = self.batches.usage_of(job, "key")
+
+        get.assert_called_once_with(f"{self.batches.FILES_URL}/out/content", "key")
+        self.assertEqual(
+            {k: usage[k] for k in ("prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens")},
+            {"prompt_tokens": 1_000_000, "cached_tokens": 100_000, "completion_tokens": 500_000,
+             "reasoning_tokens": 400_000},
+        )
+        # Half of: 0.9 M uncached input × 0.70 + 0.1 M cached × 0.07 + 0.5 M output × 2.10.
+        self.assertAlmostEqual(usage["cost_usd"], 0.5 * (0.63 + 0.007 + 1.05))
+
+    def test_each_batch_is_also_recorded_in_monitoring_reports(self) -> None:
+        line = {"job_id": "job", "status": "SUCCESS", "failed": 0, "cost_usd": 0.02}
+        seen: dict = {}
+
+        def run(command, **kwargs):
+            seen["command"] = command
+            with open(command[-1], encoding="utf-8") as metrics:
+                seen["metrics"] = json.load(metrics)
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        with (
+            patch.object(self.batches.subprocess, "run", side_effect=run),
+            patch.object(self.batches.tempfile, "NamedTemporaryFile", side_effect=self._closed_temp_file),
+        ):
+            self.batches.record(line)
+
+        self.assertEqual(seen["command"][:4], ["/usr/bin/bash", str(self.batches.RECORD_REPORT), "llm_batch", "ok"])
+        self.assertEqual(seen["metrics"], line)
+        self.assertEqual(self.batches.report_status({"status": "SUCCESS", "failed": 2}), "anomaly")
+        self.assertEqual(self.batches.report_status({"status": "TIMEOUT_EXCEEDED", "failed": 0}), "failed")
+
+    def test_a_recording_failure_does_not_raise(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, "", "postgres down")
+        with (
+            patch.object(self.batches.subprocess, "run", return_value=failed),
+            patch.object(self.batches.tempfile, "NamedTemporaryFile", side_effect=self._closed_temp_file),
+            patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            self.batches.record({"job_id": "job", "status": "SUCCESS", "failed": 0})
+
+        self.assertIn("postgres down", stderr.getvalue())
+
+    _real_temp_file = staticmethod(tempfile.NamedTemporaryFile)
+
+    @classmethod
+    def _closed_temp_file(cls, *args, **kwargs):
+        # Windows cannot reopen an open NamedTemporaryFile; the VPS (Linux) can.
+        return cls._real_temp_file(*args, delete=False, **kwargs)
+
+    def test_unknown_model_or_missing_output_has_no_price(self) -> None:
+        self.assertIsNone(self.batches.usage_of({"output_file": None, "model": "mistral-large-4"}, "key")["cost_usd"])
+        with patch.object(self.batches, "get", return_value=b""):
+            self.assertIsNone(self.batches.usage_of({"output_file": "out", "model": "other"}, "key")["cost_usd"])
 
 
 if __name__ == "__main__":

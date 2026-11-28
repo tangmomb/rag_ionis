@@ -4,7 +4,7 @@
 #
 #   record-report.sh <kind> <status> <metrics.json> [message.txt]
 #
-#   kind    : quality | recall | recall_gate | restore
+#   kind    : quality | recall | recall_gate | restore | llm_batch
 #   status  : ok | anomaly | failed
 #   metrics : fichier JSON (objet) des chiffres du rapport
 #   message : fichier texte du message envoyé, facultatif
@@ -20,7 +20,7 @@ kind="$1"
 status="$2"
 metrics_file="$3"
 message_file="${4:-}"
-[[ "${kind}" =~ ^(quality|recall|recall_gate|restore)$ ]] || { printf 'Unknown report kind: %s\n' "${kind}" >&2; exit 2; }
+[[ "${kind}" =~ ^(quality|recall|recall_gate|restore|llm_batch)$ ]] || { printf 'Unknown report kind: %s\n' "${kind}" >&2; exit 2; }
 [[ "${status}" =~ ^(ok|anomaly|failed)$ ]] || { printf 'Unknown report status: %s\n' "${status}" >&2; exit 2; }
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

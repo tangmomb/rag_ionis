@@ -13,7 +13,7 @@ conteneur ponctuel construit sur l'image de l'API :
    fidélité et de pertinence sont publiées comme annotations Phoenix.
 3. Rapport : volume, erreurs, latence, coût estimé, votes et notes. La
    dernière ligne imprimée est un JSON {"message", "anomaly"}. Le script hôte
-   envoie le rapport par e-mail avec la configuration SMTP du VPS.
+   l'enregistre et ne l'envoie par e-mail qu'en cas d'anomalie.
 """
 
 from __future__ import annotations
@@ -40,8 +40,9 @@ DEFAULT_MIN_FAITHFULNESS = 0.8
 DEFAULT_MAX_CANARY_FAILURES = 2
 ANNOTATION_IDENTIFIER = "quality-judge"
 MAX_JUDGE_CONTEXT_CHARS = 30_000
-JUDGE_MAX_OUTPUT_TOKENS = 4_000
 JUDGE_BATCH_TIMEOUT_HOURS = 2
+# docs.mistral.ai/capabilities/batch: batch requests cost half the standard price.
+BATCH_DISCOUNT = 0.5
 JUDGE_BATCH_POLL_SECONDS = 10
 JUDGE_BATCH_ACTIVE_STATUSES = {"QUEUED", "RUNNING", "CANCELLATION_REQUESTED"}
 DAILY_JUDGE_DEADLINE_SECONDS = 165 * 60
@@ -113,6 +114,30 @@ class JudgeSummary:
     faithfulness: list[float] = field(default_factory=list)
     relevance: list[float] = field(default_factory=list)
     flagged: list[str] = field(default_factory=list)
+
+
+@dataclass
+class JudgeUsage:
+    """Tokens of the judge's batch, summed over its output file (rejected answers are billed too)."""
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: int = 0
+
+    def add(self, usage: Mapping[str, Any]) -> None:
+        self.prompt_tokens += usage.get("prompt_tokens") or 0
+        self.completion_tokens += usage.get("completion_tokens") or 0
+        self.cached_tokens += (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+        self.reasoning_tokens += (usage.get("completion_tokens_details") or {}).get("reasoning_tokens") or 0
+
+    def cost_usd(self, model: str) -> float | None:
+        """Estimated price: the model's standard rates (cached input at its own rate) with the batch discount."""
+        from interface.backend.llm_providers import estimated_llm_cost_usd
+
+        cost = estimated_llm_cost_usd(
+            model, self.prompt_tokens, self.completion_tokens, cached_tokens=self.cached_tokens
+        )
+        return None if cost is None else round(BATCH_DISCOUNT * sum(cost), 6)
 
 
 @dataclass
@@ -250,7 +275,9 @@ def judge_user_prompt(item: JudgeInput) -> str:
     )
 
 
-def judge_batch(items: Mapping[str, JudgeInput], *, model: str, deadline: float) -> dict[str, JudgeResult]:
+def judge_batch(
+    items: Mapping[str, JudgeInput], *, model: str, deadline: float, usage: JudgeUsage | None = None,
+) -> dict[str, JudgeResult]:
     from mistralai.client import Mistral
 
     from interface.backend.llm_providers import extract_mistral_text
@@ -273,7 +300,6 @@ def judge_batch(items: Mapping[str, JudgeInput], *, model: str, deadline: float)
                         {"role": "user", "content": judge_user_prompt(item)},
                     ],
                     "response_format": response_format,
-                    "max_tokens": JUDGE_MAX_OUTPUT_TOKENS,
                 },
             },
             ensure_ascii=False,
@@ -316,6 +342,8 @@ def judge_batch(items: Mapping[str, JudgeInput], *, model: str, deadline: float)
                         if custom_id not in items or custom_id in results:
                             continue
                         response = row["response"]
+                        if usage is not None:
+                            usage.add(((response or {}).get("body") or {}).get("usage") or {})
                         if row.get("error") or response.get("status_code", 200) != 200:
                             continue
                         body = response["body"]
@@ -374,7 +402,9 @@ def judge_traces(
     *,
     model: str,
     deadline: float,
+    usage: JudgeUsage | None = None,
 ) -> dict[str, JudgeSummary]:
+    """Judge the traces of every project in one batch. `usage`, if given, receives its tokens."""
     summaries = {project: JudgeSummary() for project in traces_by_project}
     items: dict[str, JudgeInput] = {}
     projects: dict[str, str] = {}
@@ -399,7 +429,9 @@ def judge_traces(
     if not items:
         return summaries
     try:
-        results = judge_batch(items, model=model, deadline=deadline)
+        results = judge_batch(
+            items, model=model, deadline=deadline, **({"usage": usage} if usage is not None else {}),
+        )
     except Exception as exc:
         print(f"[quality] batch judge failed: {type(exc).__name__}", file=sys.stderr)
         results = {}
@@ -532,6 +564,7 @@ def estimated_cost_of_llm_spans(spans: Iterable[Mapping[str, Any]]) -> tuple[flo
             attributes.get("llm.model_name"),
             attributes.get("llm.token_count.prompt"),
             attributes.get("llm.token_count.completion"),
+            cached_tokens=attributes.get("llm.token_count.prompt_details.cache_read"),
         )
         if cost is None:
             unpriced += 1
@@ -595,6 +628,7 @@ def build_report(
     min_faithfulness: float,
     max_canary_failures: int,
     retrieval_cost_usd: float = 0.0,
+    unpriced_llm_calls: int = 0,
 ) -> tuple[str, list[str]]:
     anomalies: list[str] = []
     average_cost = average_cost_per_request(traffic_cost_usd, retrieval_cost_usd, requests)
@@ -602,6 +636,9 @@ def build_report(
         anomalies.append(f"{errors} requête(s) en erreur")
     if traffic_cost_usd > budget_usd:
         anomalies.append(f"coût {traffic_cost_usd:.2f} $ > budget {budget_usd:.2f} $")
+    if unpriced_llm_calls:
+        # A model missing from the tariff table would otherwise cost $0 without a word.
+        anomalies.append(f"{unpriced_llm_calls} appel(s) LLM sans tarif : coût sous-estimé")
     lines = [
         f"Trafic : {requests} requête(s), {errors} erreur(s)",
         f"Latence réponse prête : p50 {_format_ms(percentile(answer_ready_ms, 50))}, "
@@ -706,7 +743,7 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         limit=SPAN_LIMIT,
         timeout=DAY_SPANS_TIMEOUT_SECONDS,
     )
-    traffic_cost_usd, _unpriced = estimated_cost_of_llm_spans(llm_spans)
+    traffic_cost_usd, unpriced_llm_calls = estimated_cost_of_llm_spans(llm_spans)
     retrieval_cost_usd = retrieval_cost_of_spans(
         span
         for name in RETRIEVAL_COST_SPAN_NAMES
@@ -727,7 +764,8 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
     traces_by_project = {TRAFFIC_PROJECT: [_trace_id(span) for span in root_spans]}
     if canary is not None:
         traces_by_project[canary_project] = canary.trace_ids
-    summaries = judge_traces(client, traces_by_project, model=model, deadline=deadline)
+    judge_usage = JudgeUsage()
+    summaries = judge_traces(client, traces_by_project, model=model, deadline=deadline, usage=judge_usage)
     traffic_judge = summaries[TRAFFIC_PROJECT]
     canary_judge = summaries.get(canary_project) if canary is not None else None
 
@@ -740,6 +778,7 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         answer_ready_ms=answer_ready_ms,
         traffic_cost_usd=traffic_cost_usd,
         retrieval_cost_usd=retrieval_cost_usd,
+        unpriced_llm_calls=unpriced_llm_calls,
         feedback=feedback,
         traffic_judge=traffic_judge,
         canary=canary,
@@ -757,11 +796,13 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         answer_ready_ms=answer_ready_ms,
         traffic_cost_usd=traffic_cost_usd,
         retrieval_cost_usd=retrieval_cost_usd,
+        unpriced_llm_calls=unpriced_llm_calls,
         feedback=feedback,
         traffic_judge=traffic_judge,
         canary=canary,
         canary_judge=canary_judge,
         judge_model=model,
+        judge_usage=judge_usage,
     )
     metrics["anomalies"] = anomalies
     return {
@@ -785,6 +826,8 @@ def report_metrics(
     canary_judge: JudgeSummary | None,
     judge_model: str,
     retrieval_cost_usd: float = 0.0,
+    judge_usage: JudgeUsage | None = None,
+    unpriced_llm_calls: int = 0,
 ) -> dict[str, Any]:
     """Numbers stored in monitoring.reports, to chart quality over time."""
     average_cost = average_cost_per_request(traffic_cost_usd, retrieval_cost_usd, requests)
@@ -796,6 +839,7 @@ def report_metrics(
         "answer_ready_p95_ms": percentile(answer_ready_ms, 95),
         "traffic_cost_usd": round(traffic_cost_usd, 6),
         "traffic_retrieval_cost_usd": round(retrieval_cost_usd, 6),
+        "traffic_unpriced_llm_calls": unpriced_llm_calls,
         "average_cost_per_request_usd": round(average_cost, 6) if average_cost is not None else None,
         "feedback_positive": feedback[0],
         "feedback_negative": feedback[1],
@@ -805,6 +849,17 @@ def report_metrics(
         "traffic_faithfulness": mean(traffic_judge.faithfulness),
         "traffic_relevance": mean(traffic_judge.relevance),
     }
+    if judge_usage is not None:
+        # The judge's own batch: traffic and, on Saturdays, the canary, in one batch.
+        metrics.update(
+            {
+                "judge_prompt_tokens": judge_usage.prompt_tokens,
+                "judge_cached_tokens": judge_usage.cached_tokens,
+                "judge_completion_tokens": judge_usage.completion_tokens,
+                "judge_reasoning_tokens": judge_usage.reasoning_tokens,
+                "judge_cost_usd": judge_usage.cost_usd(judge_model),
+            }
+        )
     if canary is not None and canary_judge is not None:
         metrics.update(
             {

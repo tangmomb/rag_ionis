@@ -2,8 +2,8 @@
 # Tâches de surveillance de la qualité, lancées par rag-ionis-monitor@.service :
 #   quality : canari, LLM juge et rapport de la veille (chaque matin)
 #   restore : restauration de la dernière sauvegarde dans une base jetable (chaque lundi)
-# Chaque tâche envoie son résultat par e-mail et l'enregistre dans la table
-# monitoring.reports (deploy/record-report.sh). Un crash fait échouer le service,
+# Chaque tâche enregistre son résultat dans la table monitoring.reports
+# (deploy/record-report.sh) et ne l'envoie par e-mail qu'en cas d'anomalie. Un crash fait échouer le service,
 # ce qui déclenche l'alerte OnFailure.
 set -euo pipefail
 
@@ -59,6 +59,8 @@ print(json.dumps(value, ensure_ascii=False) if isinstance(value, (dict, list)) e
 }
 
 # Enregistre le rapport avant l'envoi pour conserver les résultats si SMTP échoue.
+# E-mail seulement pour une alerte (statut autre que ok) : un rapport sans souci se
+# lit sur le dashboard, pas dans la boîte mail.
 publish() {
   local kind="$1" status="$2" metrics="$3" message="$4"
   printf '%s\n' "${metrics}" >"${workdir}/metrics.json"
@@ -66,7 +68,9 @@ publish() {
   /usr/bin/bash "${script_dir}/record-report.sh" "${kind}" "${status}" \
     "${workdir}/metrics.json" "${workdir}/message.txt" ||
     printf 'Warning: %s report not recorded in monitoring.reports.\n' "${kind}" >&2
-  printf '%s\n' "${message}" | /usr/bin/python3 "${email_script}" "[RAG IONIS] ${message%%$'\n'*}"
+  if [[ "${status}" != "ok" ]]; then
+    printf '%s\n' "${message}" | /usr/bin/python3 "${email_script}" "[RAG IONIS] ${message%%$'\n'*}"
+  fi
 }
 
 record_failure() {

@@ -18,7 +18,7 @@ class ReconcileWhisperOcrTests(unittest.TestCase):
             "Reference OCR.",
         )
 
-        self.assertGreaterEqual(request["max_output_tokens"], 8192)
+        self.assertNotIn("max_output_tokens", request)
 
     def test_luna_retries_a_truncated_response(self) -> None:
         valid_payload = json.dumps(

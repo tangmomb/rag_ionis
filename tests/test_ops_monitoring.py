@@ -139,10 +139,9 @@ class GrafanaTests(unittest.TestCase):
         self.assertEqual(no_data.pop("rag-ionis-logs-absent"), "Alerting")
         self.assertEqual(set(no_data.values()), {"OK"})
 
-    def test_latency_rule_matches_the_slo(self) -> None:
-        rule = next(r for r in grafana.alert_rules() if r["uid"] == "rag-ionis-answer-ready-p95")
-        self.assertIn("rag_answer_ready_ms", rule["data"][0]["model"]["expr"])
-        self.assertEqual(rule["data"][2]["model"]["conditions"][0]["evaluator"]["params"], [10_000])
+    def test_latency_is_followed_on_the_dashboard_not_by_an_alert(self) -> None:
+        uids = {rule["uid"] for rule in grafana.alert_rules()}
+        self.assertNotIn("rag-ionis-answer-ready-p95", uids)
 
     def test_dashboard_skips_infinity_panels_without_the_plugin(self) -> None:
         def flat(dashboard: dict) -> list[dict]:
@@ -161,7 +160,7 @@ class GrafanaTests(unittest.TestCase):
         }
         self.assertEqual(roots, {
             # Séries de /api/monitoring/history.
-            ("history", "recall"),
+            ("history", "traffic_faithfulness"),
             ("history", "faithfulness"),
             ("history", "canary_comparison.recall"),
             ("history", "canary_comparison.judge"),

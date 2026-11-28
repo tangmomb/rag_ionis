@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # Tâches de surveillance de la qualité, lancées par rag-ionis-monitor@.service :
 #   quality : canari, LLM juge et rapport de la veille (chaque matin)
-#   recall  : recall du golden dataset sur la prod (le 1er et le 15 du mois)
 #   restore : restauration de la dernière sauvegarde dans une base jetable (chaque lundi)
 # Chaque tâche envoie son résultat par e-mail et l'enregistre dans la table
 # monitoring.reports (deploy/record-report.sh). Un crash fait échouer le service,
@@ -9,7 +8,7 @@
 set -euo pipefail
 
 if [[ $# -ne 1 ]]; then
-  printf 'Usage: %s <quality|recall|restore>\n' "$0" >&2
+  printf 'Usage: %s <quality|restore>\n' "$0" >&2
   exit 2
 fi
 
@@ -108,57 +107,6 @@ runpy.run_path("/tmp/rag-ionis-quality.py", run_name="__main__")
     publish quality "$([[ "${anomaly}" == "True" ]] && echo anomaly || echo ok)" \
       "$(printf '%s\n' "${result}" | json_field metrics)" \
       "$(printf '%s\n' "${result}" | json_field message)"
-    ;;
-  recall)
-    baseline="$(cat .golden-recall-baseline 2>/dev/null || true)"
-    baseline_args=()
-    if [[ "${baseline}" =~ ^(0(\.[0-9]+)?|1(\.0+)?)$ ]]; then
-      baseline_args=(--baseline-recall "${baseline}")
-    fi
-    # Recherche seule, sans trace Phoenix : la mesure ne pollue pas les métriques de prod.
-    set +e
-    output="$("${run_api[@]}" -e PHOENIX_ENABLED=false \
-      api python -m interface.backend.golden_recall "${baseline_args[@]}")"
-    status=$?
-    set -e
-    printf '%s\n' "${output}"
-    result="$(printf '%s\n' "${output}" | last_json)"
-    if [[ -z "${result}" ]]; then
-      printf 'Recall run failed (exit %s, no result).\n' "${status}" >&2
-      record_failure recall "${status}"
-      exit 1
-    fi
-    # Copie locale, une ligne par mesure (la référence est monitoring.reports).
-    printf '%s\n' "${result}" | python3 -c '
-import json, sys, datetime
-row = json.load(sys.stdin)
-row["measured_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
-print(json.dumps(row, ensure_ascii=False))
-' >>"${state_dir}/recall-history.jsonl"
-    # golden_recall sort en erreur si le plancher ou la baisse maximale est franchi.
-    summary="$(printf '%s\n' "${result}" | python3 -c '
-import json, sys
-row = json.load(sys.stdin)
-ok, baseline = sys.argv[1] == "0", sys.argv[2]
-fmt = lambda v: "—" if v is None else format(v, ".1%")
-video, chunk = fmt(row.get("video_recall")), fmt(row.get("chunk_recall"))
-reference = " (référence " + fmt(float(baseline)) + ")" if baseline else ""
-measured = row.get("measured_case_count")
-failed = len(row.get("failed_cases") or [])
-lines = [
-    ("🟢" if ok else "🔴") + " Recall prod RAG IONIS",
-    f"Vidéos : {video}{reference}",
-    f"Chunks : {chunk}",
-    f"{measured} questions mesurées, {failed} en échec",
-]
-if not ok:
-    lines.append("Plancher ou baisse maximale franchi : voir journalctl -u rag-ionis-monitor@recall")
-row["baseline_recall"] = float(baseline) if baseline else None
-print(json.dumps({"status": "ok" if ok else "anomaly", "message": "\n".join(lines), "metrics": row}, ensure_ascii=False))
-' "${status}" "${baseline}")"
-    publish recall "$(printf '%s\n' "${summary}" | json_field status)" \
-      "$(printf '%s\n' "${summary}" | json_field metrics)" \
-      "$(printf '%s\n' "${summary}" | json_field message)"
     ;;
   restore)
     exec 9>"${state_dir}/backup.lock"
@@ -275,7 +223,7 @@ PY
       "$(printf '%s\n' "${summary}" | json_field message)"
     ;;
   *)
-    printf 'Unknown monitoring task: %s (expected quality, recall or restore)\n' "${task}" >&2
+    printf 'Unknown monitoring task: %s (expected quality or restore)\n' "${task}" >&2
     exit 2
     ;;
 esac

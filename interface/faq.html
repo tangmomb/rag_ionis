@@ -2555,34 +2555,6 @@
                         <td>E-mail via Grafana</td>
                       </tr>
                       <tr>
-                        <th scope="row">Latence des réponses</th>
-                        <td>Grafana Cloud, sur les logs Loki</td>
-                        <td>Grafana, règle évaluée toutes les 5 min</td>
-                        <td>
-                          p95
-                          <span class="faq-info-term">
-                            « réponse prête »<span class="faq-info faq-info-inline">
-                              <button
-                                type="button"
-                                class="faq-info-trigger"
-                                aria-label="Que signifie réponse prête ?"
-                                aria-describedby="faq-answer-ready-tooltip"
-                              >i</button>
-                              <span id="faq-answer-ready-tooltip" class="faq-tooltip" role="tooltip">
-                                Temps mesuré par l’API entre le début du traitement
-                                de la question et le moment où la réponse complète,
-                                avec ses sources, est prête à être envoyée.
-                                La durée totale du traitement (<code>rag_completed_ms</code>)
-                                inclut aussi la mise à jour de la mémoire de la
-                                conversation, effectuée ensuite.
-                              </span>
-                            </span>
-                          </span>
-                          au-dessus de 10 s sur une fenêtre de 3 h, pendant 30 min
-                        </td>
-                        <td>E-mail via Grafana</td>
-                      </tr>
-                      <tr>
                         <th scope="row">Refus par quota ou budget</th>
                         <td>Limites de l’API et Grafana Cloud (Loki)</td>
                         <td>API à chaque question, Grafana toutes les 5 min</td>
@@ -2722,24 +2694,6 @@
                         </td>
                       </tr>
                       <tr>
-                        <th scope="row">Recall en production</th>
-                        <td>
-                          Test sur le golden dataset, systemd et Healthchecks.io
-                          (grâce de 3 h)
-                        </td>
-                        <td>
-                          Timer systemd, les 1<sup>er</sup> et 15 du mois à 2 h
-                        </td>
-                        <td>
-                          Recall sous 80 % ou en baisse de plus de 5 points par
-                          rapport à la référence, mesure absente
-                        </td>
-                        <td>
-                          Rapport et alertes envoyés par le VPS par e-mail.
-                          Surveillance indépendante par Healthchecks.
-                        </td>
-                      </tr>
-                      <tr>
                         <th scope="row">
                           <a href="#maintenance-simulation"
                             >Conversations simulées</a
@@ -2774,7 +2728,7 @@
                     Les identifiants SMTP restent sur le serveur, hors du dépôt.
                   </p>
                   <p>
-                    Chacune des six tâches planifiées surveillées a son propre
+                    Chacune des cinq tâches planifiées surveillées a son propre
                     contrôle dans
                     <a
                       href="https://healthchecks.io"
@@ -2887,7 +2841,7 @@ ExecStartPost=-/usr/bin/bash /usr/local/bin/rag-ionis-healthcheck.sh %n success<
               <p>
                 Le recall du golden dataset, déjà vérifié avant chaque
                 déploiement qui touche la recherche, est aussi remesuré
-                <strong>sur la prod</strong> le 1er et le 15 du mois, pour
+                <strong>sur la prod</strong> chaque samedi par le canari, pour
                 repérer une dérive sans déploiement.
               </p>
               <p>
@@ -2910,7 +2864,7 @@ ExecStartPost=-/usr/bin/bash /usr/local/bin/rag-ionis-healthcheck.sh %n success<
                     <span class="quality-key quality-key-gate"></span>avant un
                     déploiement
                     <span class="quality-key quality-key-prod"></span>mesure en
-                    prod (1er et 15 du mois)
+                    prod (1er et 15 du mois, jusqu’au 28/11/2026)
                     <span class="quality-key quality-key-threshold"></span>seuil
                   </p>
                   <div class="quality-chart-plot">
@@ -3269,10 +3223,6 @@ backups/rag_ionis/2026-11-18T0238Z/phoenix.db</code></pre>
                   au moins 3 réponses en erreur serveur (5xx) en 15 minutes ;
                 </li>
                 <li>au moins 2 questions en échec en 30 minutes ;</li>
-                <li>
-                  une latence p95 de la réponse au-dessus de 10&nbsp;s sur 3
-                  heures ;
-                </li>
                 <li>
                   plus de 20 questions refusées par les limites en une heure,
                   signe d’un robot ou d’un budget épuisé ;
@@ -4285,7 +4235,7 @@ backups/rag_ionis/2026-11-18T0238Z/phoenix.db</code></pre>
               details: [
                 point.kind === "recall_gate"
                   ? "Avant un déploiement"
-                  : "Mesure en prod (1er et 15 du mois)",
+                  : "Mesure en prod (1er et 15 du mois, jusqu’au 28/11/2026)",
                 ...(point.commit ? [`commit ${point.commit}`] : []),
               ],
             }));

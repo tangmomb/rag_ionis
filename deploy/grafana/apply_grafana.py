@@ -5,7 +5,7 @@ Ce que le script crée ou met à jour (idempotent, on le relance après une modi
   - le point de contact e-mail « rag-ionis-email » ;
   - le groupe d'alertes « rag-ionis », évalué toutes les 5 min sur les logs Loki ;
   - le dashboard « RAG IONIS — santé » : trafic, erreurs et latence (Loki),
-    recall et fidélité dans le temps (/api/monitoring/history, via Infinity).
+    canari et fidélité dans le temps (/api/monitoring/history, via Infinity).
 
 Les alertes passent directement par le point de contact (routage simplifié de la
 règle) : la politique de notification du stack n'est pas modifiée.
@@ -148,20 +148,6 @@ def alert_rules() -> list[dict[str, Any]]:
             "Ouvrir la trace Phoenix correspondante.",
         ),
         _rule(
-            "rag-ionis-answer-ready-p95",
-            "RAG : latence p95 > 10 s",
-            "quantile_over_time(0.95, "
-            f'{API} | rag_event="rag_answered" | json ready="rag_answer_ready_ms" '
-            '| __error__="" | unwrap ready [3h]) by ()',
-            window_seconds=10800,
-            evaluator="gt",
-            threshold=10_000,
-            pending="30m",
-            summary="Latence « réponse prête » p95 au-dessus de 10 s sur 3 h (SLO).",
-            runbook="Comparer les étapes dans Phoenix (retrieval, rerank, LLM) ; "
-            "un fournisseur lent se voit sur le span LLM. Beszel pour le CPU/temps volé.",
-        ),
-        _rule(
             "rag-ionis-rate-limited",
             "API : beaucoup de questions refusées",
             f"sum(count_over_time({API} | status = 429 [1h]))",
@@ -233,8 +219,7 @@ def _target(uid: str, expr: str, legend: str = "", instant: bool = False) -> dic
     }
 
 
-# The Infos panel spans the full width above every other panel.
-INFOS_HEIGHT = 9
+ALERTS_HEIGHT = 12
 # Container health and Upptime share the row under the stats.
 HEALTH_ROW_HEIGHT = 6
 UPPTIME_SUMMARY_URL = "https://raw.githubusercontent.com/tangmomb/status/master/history/summary.json"
@@ -249,7 +234,7 @@ def _stat(
     return {
         "type": "stat",
         "title": title,
-        "gridPos": {"x": x, "y": INFOS_HEIGHT, "w": w, "h": 4},
+        "gridPos": {"x": x, "y": 0, "w": w, "h": 4},
         "datasource": _loki(uid),
         "targets": [_target(uid, expr, instant=True)],
         "fieldConfig": {
@@ -454,6 +439,7 @@ def _batch_panels(uid: str, phase: str, label: str) -> list[dict]:
             target(daily("sent_clock_s", "min_over_time"), "Envoi", "A"),
             target(daily("received_clock_s", "max_over_time"), "Réception", "B"),
         ],
+        # Seconds since Paris midnight, shown as HH:mm:ss: a batch ends within a minute.
         unit="clocks",
         custom=HOURLY_LINE,
     ) | {"interval": "1d"}
@@ -537,22 +523,6 @@ def _backup_panels(uid: str) -> list[dict]:
             f'sum(count_over_time({RESTORE} |= "Report recorded: restore (ok)" [8d])) or vector(0)',
             "réussi", "absent ou en échec",
         ),
-        {
-            "type": "logs",
-            "title": "Historique des sauvegardes et des tests",
-            "gridPos": {"x": 0, "y": 0, "w": 24, "h": 7},
-            "datasource": _loki(uid),
-            "targets": [
-                _target(
-                    uid,
-                    '{app="rag-ionis", unit=~"rag-ionis-backup.service|rag-ionis-monitor@restore.service'
-                    '|rag-ionis-notify-failure@rag-ionis-backup.service.service"} '
-                    '|~ "Sauvegarde .* terminée|Report recorded: restore|Email alert sent"',
-                )
-            ],
-            "options": {"showTime": True, "wrapLogMessage": True, "sortOrder": "Descending", "enableLogDetails": False},
-            "timeFrom": HISTORY_WINDOW,
-        },
     ]
 
 
@@ -571,22 +541,6 @@ def _content_update_panels(uid: str) -> list[dict]:
         _value_stat(uid, "Dernière mise à jour des stats", _last_line_time(UPDATE_STATS, "terminee", HISTORY_WINDOW), "dateTimeFromNow"),
         _value_stat(uid, "Vidéos suivies", last(UPDATE_STATS, STATS_SUMMARY, "videos"), "short"),
         _value_stat(uid, "Erreurs (stats)", last(UPDATE_STATS, STATS_SUMMARY, "err"), "short", red_above=1),
-        {
-            "type": "logs",
-            "title": "Historique des mises à jour du contenu",
-            "gridPos": {"x": 0, "y": 0, "w": 24, "h": 7},
-            "datasource": _loki(uid),
-            "targets": [
-                _target(
-                    uid,
-                    '{app="rag-ionis", unit=~"rag-ionis-update@(videos|stats).service'
-                    '|rag-ionis-notify-failure@rag-ionis-update@(videos|stats).service.service"} '
-                    '|~ "Mise a jour des .* terminee|update skipped|Email alert sent"',
-                )
-            ],
-            "options": {"showTime": True, "wrapLogMessage": True, "sortOrder": "Descending", "enableLogDetails": False},
-            "timeFrom": HISTORY_WINDOW,
-        },
     ]
 
 
@@ -624,7 +578,7 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
     }
     return _timeseries(
         title,
-        {"x": x, "y": INFOS_HEIGHT + 13 + HEALTH_ROW_HEIGHT, "w": 12, "h": 8},
+        {"x": x, "y": 13 + HEALTH_ROW_HEIGHT, "w": 12, "h": 8},
         datasource,
         [target],
         unit="percentunit",
@@ -635,168 +589,425 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
     )
 
 
-# Keep in sync with the timers in deploy/systemd/ and the FAQ section
-# "Comment la santé du système est-elle surveillée ?" (interface/faq.html).
-INFOS_MARKDOWN = f"""\
-| En continu | Chaque jour (timers systemd) | Chaque semaine et chaque mois | Alertes, toutes par e-mail |
-|---|---|---|---|
-| **Docker** : santé de Postgres, de l'API et de Phoenix toutes les 60 s, relevée chaque minute dans les logs<br>**Beszel** : CPU, RAM, disque, conteneurs<br>**Upptime** : site, `/health` et Beszel, programmé toutes les 5 min mais en pratique quelques fois par jour<br>**Grafana** : alertes évaluées toutes les 5 min | **0 h 30–0 h 45** : sauvegarde Postgres et Phoenix vers S3<br>**4 h** : rapport qualité (canari complet le samedi)<br>**8 h–12 h** : conversations simulées, premières questions<br>**12 h 30** : lot de relances (Mistral Batch)<br>**16 h–20 h** : relances envoyées<br>**21 h** : statistiques, si nécessaire<br>**22 h 30** : questions simulées du lendemain | **Lundi 1 h 15** : test de restauration<br>**Dimanche 21 h 30** : mise à jour des vidéos<br>**1er et 15 du mois, 2 h** : recall sur le golden dataset | **Grafana** : 3 réponses 5xx en 15 min, 2 `rag_failed` en 30 min, p95 > 10 s sur 3 h, plus de 20 refus 429 en 1 h, aucun log systemd depuis 26 h, un conteneur en échec 5 min sur 10<br>**VPS** : une tâche systemd échoue (avec la fin de son journal)<br>**Healthchecks.io** : une des 6 tâches surveillées absente ou en retard<br>**Upptime** : site lent ou inaccessible<br>**Beszel** : VPS injoignable ou saturé |
+CANARY_HISTORY_TITLE = "Canari dans le temps (seuil 80 %)"
 
-Heures de Paris. Détails : [FAQ](https://ionis.tanguym.fr/faq#maintenance-disponibilite) · [runbook]({RUNBOOK_URL}) · \
-[statut Upptime](https://tangmomb.github.io/status/) · [Beszel](https://monitor.tanguym.fr) · \
-[Healthchecks](https://healthchecks.io/projects/) · [Phoenix](http://contabo:6006) via Tailscale \
-(secours : `ssh -L 6006:127.0.0.1:6006 contabo`) · \
-retrouver une requête : `{{app="rag-ionis", service="api"}} | request_id=~"<référence>.*"`
+
+def _canary_history_panel(infinity_uid: str) -> dict:
+    """Every full weekly canary: recall and judge scores, one point per Saturday."""
+    panel = _quality_panel(
+        infinity_uid,
+        CANARY_HISTORY_TITLE,
+        "faithfulness",
+        [
+            ("canary_faithfulness", "Fidélité"),
+            ("canary_relevance", "Pertinence"),
+            ("canary_video_recall", "Recall vidéo"),
+            ("canary_chunk_recall", "Recall chunks"),
+        ],
+        0,
+    )
+    target = panel["targets"][0]
+    # A partial canary asks other questions: only full runs are comparable. Infinity filters
+    # on a declared column, hidden from the chart below.
+    target["columns"].append({"selector": "canary_full_dataset", "text": "canary_full_dataset", "type": "boolean"})
+    target["filterExpression"] = "canary_full_dataset == true"
+    panel["fieldConfig"]["overrides"].append({
+        "matcher": {"id": "byName", "options": "canary_full_dataset"},
+        "properties": [{"id": "custom.hideFrom", "value": {"viz": True, "legend": True, "tooltip": True}}],
+    })
+    return panel
+
+
+# Real API log lines (Loki), shown in the "Trafic et latence" header.
+# Real log lines, field order as the API writes them. Packed into lines of at most
+# EXAMPLE_LINE_CHARS characters: about the width of the panel on a laptop screen.
+EXAMPLE_LINE_CHARS = 167
+EXAMPLE_ANSWERED = {
+    "ts": "2026-11-28T10:54:05.681+00:00", "level": "info", "logger": "rag_ionis.http",
+    "event": "http_request", "method": "POST", "path": "/api/rag/stream", "status": 200,
+    "rag_event": "rag_answered", "action": "answer",
+    "rag_ttft_ms": 4570, "rag_answer_ready_ms": 4808, "rag_completed_ms": 4936, "duration_ms": 5025,
+    "trace_id": "390a8cf6c67477a5b461764795497687", "conversation_id": 486, "message_id": 668,
+    "client": "c1082e60a93e", "request_id": "synthetic-e1a7be31cc1a-2026-11-28-09-1", "rate_limited": False,
+}
+EXAMPLE_FAILED = {
+    "ts": "2026-11-27T08:42:03.065+00:00", "level": "info", "logger": "rag_ionis.http",
+    "event": "http_request", "method": "POST", "path": "/api/rag/stream", "status": 200,
+    "rag_event": "rag_failed", "rag_failed_after_ms": 1361, "duration_ms": 1659,
+    "error": "HTTPException: 500: API error occurred: Status 402. Body: "
+    '{"object":"error","message":"Customer monthly spending limit reached. Increase your limit to restore '
+    'access.","type":"billing_customer_monthly_spending_limit_reached","param":null,"code":"2300",'
+    '"raw_status_code":402}',
+    "trace_id": "0c9874236991615955207db67d79d846", "conversation_id": 356,
+    "client": "c1082e60a93e", "request_id": "synthetic-315f2329e2ae-2026-11-27-06-1", "rate_limited": False,
+}
+
+
+EXAMPLE_CONTAINER_HEALTH = {
+    "event": "container_health",
+    "postgres": "healthy", "postgres_ok": 1, "postgres_exit": 0, "postgres_failing_streak": 0,
+    "api": "healthy", "api_ok": 1, "api_exit": 0, "api_failing_streak": 0,
+    "phoenix": "healthy", "phoenix_ok": 1, "phoenix_exit": 0, "phoenix_failing_streak": 0,
+    "unhealthy": 0,
+}
+EXAMPLE_UPPTIME_LASTCHECK = {
+    "event": "upptime_last_check", "last_run_at": "2026-11-28T12:25:55Z", "last_run_epoch": 1795868755,
+    "age_minutes": 34, "conclusion": "success",
+    "run_url": "https://github.com/tangmomb/status/actions/runs/46144622403",
+}
+
+# Real lines of the systemd tasks (plain text, not JSON), as written in their journal.
+EXAMPLE_BACKUP = (
+    "Sauvegarde 2026-11-27T2337Z terminée.",
+    "postgres.dump : 10473306 octets",
+    "phoenix.db : 204369920 octets",
+)
+EXAMPLE_RESTORE = ("Report recorded: restore (ok).",)
+EXAMPLE_BACKUP_FAILURE = ("Email alert sent for rag-ionis-backup.service.",)
+EXAMPLE_VIDEOS = ("Mise a jour des videos terminee: 0 nouvelle(s), 0 pipeline(s) termine(s), 0 erreur(s).",)
+EXAMPLE_STATS = (
+    "Mise a jour des stats terminee: 209 video(s), 209 snapshot(s), 0 erreur(s).",
+    "stats update skipped: last successful run was 172627 seconds ago.",
+)
+EXAMPLE_LLM_BATCH = {
+    "event": "llm_batch", "phase": "nuit", "job_id": "e6969022-d7cf-4d99-bd3b-3af7eb7e24ea",
+    "status": "SUCCESS", "requested": 30, "received": 30, "failed": 0,
+    "sent_at": "2026-11-27T22:30:10+01:00", "received_at": "2026-11-27T22:30:43+01:00",
+    "sent_clock_s": 81010, "received_clock_s": 81043, "duration_s": 33,
+}
+
+
+def _text_example(*lines: str) -> str:
+    """Plain-text log lines as a Markdown code block."""
+    return "```\n" + "\n".join(lines) + "\n```\n"
+
+
+def _log_example(line: dict[str, Any]) -> str:
+    """A log line as a Markdown JSON block, fields packed to fill the panel's width."""
+    fields = [json.dumps({key: value}, ensure_ascii=False)[1:-1] for key, value in line.items()]
+    rows: list[str] = []
+    for field in fields:
+        if rows and len(rows[-1]) + 2 + len(field) <= EXAMPLE_LINE_CHARS:
+            rows[-1] += ", " + field
+        else:
+            rows.append(field)
+    return "```json\n{" + ",\n ".join(rows) + "}\n```\n"
+
+PHOENIX_LINK = "[Phoenix](http://contabo:6006) via Tailscale (secours : `ssh -L 6006:127.0.0.1:6006 contabo`)"
+HEALTHCHECKS_LINK = "[Healthchecks](https://healthchecks.io/projects/)"
+GOLDEN_DATASET_URL = (
+    "https://docs.google.com/spreadsheets/d/1JtLiCc_nJ7mhCmA_AOgGuRQ0Eu4OFvT07KFsCWhu2DM/edit?gid=1961057140"
+)
+
+# Full-width text at the top of each row: who watches what, when, and the links.
+# Keep in sync with the timers in deploy/systemd/ and the FAQ section
+# "Comment la santé du système est-elle surveillée ?" (interface/faq.html). Heures de Paris.
+ROW_HEADERS: dict[str, tuple[str, int]] = {
+    "Trafic et latence": (
+        "- **API → Grafana**, en continu : chaque requête écrit une ligne de log `http_request` "
+        "(avec `rag_event` et les durées), envoyée à Grafana Cloud par l'agent Alloy.\n"
+        f"- **Phoenix**, en continu : la trace détaillée de chaque réponse (étapes, durées, coût). {PHOENIX_LINK}.\n"
+        "- **Trafic simulé** : premières questions de 8 h à 12 h, relances de 16 h à 20 h (groupe LLM batches).\n"
+        '- Retrouver une requête dans Explore : `{app="rag-ionis", service="api"} | request_id=~"<référence>.*"`\n\n'
+        "Exemple quand le RAG a répondu (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_ANSWERED)}"
+        "Exemple quand le RAG est en échec (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_FAILED)}"
+        "`rag_event` : `rag_answered` ou `rag_failed`. En échec, `error` donne la cause et il n'y a ni "
+        "`message_id` ni durées p50/p95 ; `status` reste 200, car la réponse en streaming était déjà "
+        "partie. `action` : `answer` ou `abstain` (la base n'a pas la réponse, compté dans « Abstentions »). Les trois durées "
+        "(`rag_ttft_ms`, `rag_answer_ready_ms`, `rag_completed_ms`) alimentent les panneaux p50/p95. "
+        "`trace_id` ouvre la "
+        "trace dans Phoenix. `client` : hash de l'IP, jamais l'IP elle-même.",
+        14,
+    ),
+    "Qualité": (
+        "- **Rapport qualité → pas un log.** Chaque jour à 4 h, `rag-ionis-monitor@quality` fait noter "
+        "par le juge LLM (Mistral Large, en batch) les réponses de la veille, celles du site comme celles "
+        "du trafic simulé. Le rapport est enregistré dans la table `monitoring.reports` ; le panneau le lit "
+        "par l'API publique `/api/monitoring/history` (champs `traffic_faithfulness` et `traffic_relevance`). "
+        f"Rapport par e-mail, tâche suivie par {HEALTHCHECKS_LINK}.\n"
+        "- **Sans le canari** : ses 84 questions du samedi ne sont pas comptées ici. Elles sont tracées dans "
+        "un projet Phoenix à part (`rag-ionis-canary`), notées séparément, et ont leur propre groupe.\n"
+        f"- Notes et explications du juge : projet `rag-ionis` dans {PHOENIX_LINK}.",
+        4,
+    ),
+    "Disponibilité": (
+        "- **Docker → log du serveur.** Docker lance le healthcheck de Postgres, de l'API et de Phoenix "
+        "toutes les 60 s ; chaque minute, la tâche `rag-ionis-container-health` relève leur état et "
+        "écrit une ligne JSON. « Santé des conteneurs » lit `postgres_ok`, `api_ok` et `phoenix_ok` "
+        "(1 = healthy). Exemple (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_CONTAINER_HEALTH)}"
+        "- **Upptime → service externe, pas un log.** Upptime teste le site, `/health` et Beszel depuis "
+        "GitHub Actions (programmé toutes les 5 min, en pratique quelques fois par jour). « Upptime : accès "
+        "depuis l'extérieur » lit le fichier `summary.json` qu'il publie sur GitHub : le tableau reste juste "
+        "même si le VPS est en panne. [Statut Upptime](https://tangmomb.github.io/status/).\n"
+        "- **Dernier check Upptime → log du serveur.** Toutes les 10 min, la tâche "
+        "`rag-ionis-upptime-lastcheck` demande à l'API GitHub l'heure du dernier passage d'Upptime et "
+        "l'écrit dans une ligne JSON ; le panneau lit `last_run_epoch`. Exemple (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_UPPTIME_LASTCHECK)}"
+        "- **Beszel → service externe, aucun panneau ici.** CPU, RAM, disque et conteneurs du VPS, en "
+        "continu : à consulter sur [Beszel](https://monitor.tanguym.fr).",
+        10,
+    ),
+    "Sauvegarde": (
+        "- **Sauvegarde → log du serveur.** `rag-ionis-backup`, chaque nuit entre 0 h 30 et 0 h 45 : "
+        "Postgres et Phoenix vers le stockage S3 de Scaleway. Les panneaux lisent la ligne de fin (heure "
+        "en UTC dans le nom) et la taille de chaque fichier. Exemple (texte libre, sans convention : une ligne = une entrée) :\n"
+        f"{_text_example(*EXAMPLE_BACKUP)}"
+        "- **Test de restauration → log du serveur.** `rag-ionis-monitor@restore`, chaque lundi à 1 h 15 : "
+        "la dernière sauvegarde est restaurée dans une base jetable. Le panneau lit le statut en fin de "
+        "ligne (`ok`, `anomaly` ou `failed`). Exemple (texte libre, sans convention : une ligne = une entrée) :\n"
+        f"{_text_example(*EXAMPLE_RESTORE)}"
+        "- **Échecs sur 7 jours → log du serveur.** Quand la sauvegarde échoue, "
+        "`rag-ionis-notify-failure` envoie l'e-mail avec la fin du journal et écrit (texte libre, sans convention ; aucun échec "
+        "récent, ligne type) :\n"
+        f"{_text_example(*EXAMPLE_BACKUP_FAILURE)}"
+        f"- Les deux tâches sont aussi suivies par {HEALTHCHECKS_LINK}.",
+        12,
+    ),
+    "Mise à jour du contenu": (
+        "- **Mise à jour des vidéos → log du serveur.** `rag-ionis-update@videos`, chaque dimanche à "
+        "21 h 30 : relit la chaîne YouTube, puis transcrit, découpe et indexe les nouvelles vidéos. Les "
+        "panneaux lisent l'heure et les trois nombres de la ligne de fin. Exemple (texte libre, sans convention : une ligne = une entrée) :\n"
+        f"{_text_example(*EXAMPLE_VIDEOS)}"
+        f"- Tâche suivie par {HEALTHCHECKS_LINK} ; un échec envoie un e-mail avec la fin du journal.",
+        5,
+    ),
+    "Mise à jour des statistiques": (
+        "- **Statistiques YouTube → log du serveur.** `rag-ionis-update@stats`, chaque soir à 21 h : "
+        "rafraîchit vues, likes et commentaires si la dernière réussite date d'environ 3 jours, sinon le "
+        "passage est sauté. Les panneaux lisent la ligne de fin ; un passage sauté écrit la seconde. "
+        "Exemple (texte libre, sans convention : une ligne = une entrée) :\n"
+        f"{_text_example(*EXAMPLE_STATS)}"
+        f"- Tâche suivie par {HEALTHCHECKS_LINK} ; un échec envoie un e-mail avec la fin du journal.",
+        5,
+    ),
+    "Canari": (
+        "- **Canari → pas un log.** Chaque samedi à 4 h, dans le rapport qualité : les 84 questions du "
+        f"[golden dataset]({GOLDEN_DATASET_URL}) passent par le RAG complet ; on mesure le recall et le "
+        "juge LLM note les réponses. Les conversations sont supprimées ensuite. Les résultats sont "
+        "enregistrés dans `monitoring.reports` et lus par `/api/monitoring/history` "
+        "(`canary_comparison` pour les comparaisons, `faithfulness` pour la courbe).\n"
+        f"- Traces : projet `rag-ionis-canary` dans {PHOENIX_LINK}.",
+        3,
+    ),
+    "LLM batches": (
+        "- **Simulateur de trafic** : à 22 h 30, un batch Mistral écrit les questions du lendemain, posées "
+        "au RAG de 8 h à 12 h ; à 12 h 30, un second batch écrit les relances, envoyées de 16 h à 20 h.\n"
+        "- **Batchs → log du serveur.** Toutes les 15 min, `rag-ionis-llm-batches` relève l'état des "
+        "batchs sur l'API Mistral et écrit une ligne JSON par batch ; les panneaux lisent `requested`, "
+        "`received`, `sent_clock_s` et `received_clock_s` selon `phase` (`nuit` ou `jour`). "
+        "[Console Mistral](https://console.mistral.ai/). Exemple (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_LLM_BATCH)}",
+        4,
+    ),
+}
+
+# Bottom row of the dashboard. Keep in sync with alert_rules() and the FAQ alert table.
+ALERTS_MARKDOWN = f"""Toutes les alertes arrivent par e-mail.
+
+| Qui surveille | Ce qui déclenche l'alerte |
+|---|---|
+| **Grafana** (règles évaluées toutes les 5 min sur les logs) | au moins 3 réponses 5xx de l'API en 15 min |
+| | au moins 2 questions en échec (`rag_failed`) en 30 min |
+| | plus de 20 questions refusées (429) en 1 h |
+| | aucun log des tâches systemd depuis 26 h |
+| | Postgres, l'API ou Phoenix en échec de healthcheck 5 min sur les 10 dernières |
+| **VPS** | une tâche systemd échoue : l'e-mail contient la fin de son journal |
+| **Healthchecks.io** | une des 5 tâches surveillées ne s'est pas signalée à l'heure prévue (absente ou en retard) |
+| **Upptime** | site lent ou inaccessible depuis Internet |
+| **Beszel** | VPS injoignable ou saturé (CPU, RAM, disque) |
+
+[Règles d'alerte Grafana](https://sincerecuttlefish806.grafana.net/alerting/list) · \
+[Healthchecks](https://healthchecks.io/projects/) · [statut Upptime](https://tangmomb.github.io/status/) · \
+[Beszel](https://monitor.tanguym.fr) · que faire : [runbook]({RUNBOOK_URL}) · \
+[FAQ](https://ionis.tanguym.fr/faq#maintenance-disponibilite)
 """
 
 
-# Shown in the ⓘ tooltip next to each panel title: what the panel counts, in plain words.
+def _tip(source: str, meaning: str) -> str:
+    """Tooltip in two parts: where the number is read, then what it means."""
+    return f"**D'où vient l'info :** {source}\n\n**Signification :** {meaning}"
+
+
+# Shown in the ⓘ tooltip next to each panel title (Markdown). Only what the row header above
+# does not already say: the exact field or filter, the time window, how to read the number.
 PANEL_DESCRIPTIONS = {
-    "Questions répondues": (
-        "Compte les lignes de log de l'API dont le champ JSON rag_event vaut « rag_answered » "
-        "sur la période choisie : une ligne par question qui a reçu une réponse."
+    "Questions répondues": _tip(
+        "lignes où `rag_event` = `rag_answered`, sur la période choisie.",
+        "abstentions comprises : le panneau « Abstentions » dit combien.",
     ),
-    "Questions en échec": (
-        "Compte les lignes de log de l'API dont le champ rag_event vaut « rag_failed » : le RAG a "
-        "planté en traitant la question. Le champ error de la ligne donne la cause. Rouge dès 1."
+    "Abstentions": _tip(
+        "lignes `rag_answered` où `action` = `abstain` (champ lu dans le JSON, Alloy ne l'extrait pas).",
+        "la base n'avait pas la réponse et le RAG l'a dit au lieu d'inventer. Exemple : une recette "
+        "qu'aucune vidéo ne traite ; le RAG propose alors la recherche élargie. Une hausse signale un "
+        "sujet absent du corpus ou une recherche qui se dégrade.",
     ),
-    "Réponses 5xx": (
-        "Compte les lignes de log de l'API dont le champ status vaut 500 ou plus : erreur côté "
-        "serveur. Rouge dès 1."
+    "Questions en échec": _tip(
+        "lignes où `rag_event` = `rag_failed`.",
+        "l'utilisateur voit un message d'erreur au lieu d'une réponse (Mistral en panne ou à court de "
+        "crédit, base injoignable, bug). Absentes de « Codes HTTP ≥ 400 » puisque le statut reste 200. "
+        "Rouge dès 1.",
     ),
-    "Refusées (429)": (
-        "Compte les lignes de log de l'API dont le champ status vaut 429 : question refusée par la "
-        "limite par IP ou par le budget journalier. Rouge au-delà de 20."
+    "Premier token p50": _tip(
+        "`rag_ttft_ms` des lignes `rag_answered`, médiane.",
+        "le moment où le texte commence à s'afficher. La moitié des questions sont plus rapides.",
     ),
-    "Réponse prête p50": (
-        "Sur les lignes « rag_answered », lit le champ rag_answer_ready_ms et garde la médiane : "
-        "la moitié des questions ont eu leur réponse prête en moins de ce temps. "
-        "Rouge au-delà de 10 s."
+    "Premier token p95": _tip(
+        "`rag_ttft_ms` des lignes `rag_answered`, 95e percentile.",
+        "seules les 5 % de questions les plus lentes dépassent ce temps.",
     ),
-    "Réponse prête p95": (
-        "Sur les lignes « rag_answered », lit le champ rag_answer_ready_ms et garde le 95e "
-        "percentile : 95 % des questions ont eu leur réponse prête en moins de ce temps. "
-        "Rouge au-delà de 10 s."
+    "Réponse prête p50": _tip(
+        "`rag_answer_ready_ms` des lignes `rag_answered`, médiane.",
+        "réponse complète (texte et sources) envoyée au navigateur : c'est ce qu'attend l'utilisateur.",
     ),
-    "Santé des conteneurs": (
-        "Une bande par conteneur. Chaque minute, la tâche rag-ionis-container-health relève l'état "
-        "que Docker a mesuré avec son healthcheck et l'écrit dans une ligne de log JSON (champs "
-        "postgres_ok, api_ok, phoenix_ok). Vert : healthy. Rouge : check en échec, conteneur arrêté "
-        "ou en démarrage. Vide : aucune ligne reçue."
+    "Réponse prête p95": _tip(
+        "`rag_answer_ready_ms` des lignes `rag_answered`, 95e percentile.",
+        "objectif : moins de 10 s, suivi ici et dans le rapport du matin, sans alerte.",
     ),
-    "Upptime : accès depuis l'extérieur": (
-        "Ne vient pas des logs : lit le résumé publié par Upptime (history/summary.json du dépôt "
-        "public tangmomb/status). Upptime teste le site, /health et Beszel depuis GitHub Actions "
-        "toutes les 5 min. Disponibilité sur 24 h, 7 et 30 jours, temps de réponse moyen sur 24 h."
+    "Traitement terminé p50": _tip(
+        "`rag_completed_ms` des lignes `rag_answered`, médiane.",
+        "inclut la mise à jour de la mémoire de conversation, faite après l'envoi de la réponse : "
+        "l'utilisateur ne l'attend pas, mais sa question suivante en dépend.",
     ),
-    "Dernier check Upptime": (
-        "Heure du dernier passage d'Upptime, lue toutes les 10 min sur l'API GitHub par la tâche "
-        "rag-ionis-upptime-lastcheck du VPS. Upptime est programmé toutes les 5 min, mais sur le "
-        "plan gratuit GitHub retarde ou saute ces lancements : en pratique quelques passages par jour."
+    "Traitement terminé p95": _tip(
+        "`rag_completed_ms` des lignes `rag_answered`, 95e percentile.",
+        "seules les 5 % de questions les plus lentes dépassent ce temps, mémoire comprise.",
     ),
-    "Recall : dernier canari et semaine précédente": (
-        "Canari du samedi (4 h) : les 84 questions du golden dataset passent par le RAG complet. "
-        "Recall = part des vidéos (et des extraits) attendus que la recherche a retrouvés, en moyenne "
-        "par question. Bleu : dernier canari. Gris : celui de la semaine d'avant. Mesuré depuis le "
-        "canari du 28/11 : la comparaison apparaît à partir du 5/12."
+    "Questions par heure": _tip(
+        "lignes `rag_answered` et `rag_failed`, comptées heure par heure.",
+        "chaque point compte l'heure qui le précède : le point de 17 h à 29 veut dire 29 questions "
+        "entre 16 h et 17 h. Une heure sans question est à 0.",
     ),
-    "LLM juge : dernier canari et semaine précédente": (
-        "Notes du juge LLM sur les réponses du canari du samedi. Fidélité : la réponse s'appuie sur "
-        "les sources. Pertinence : elle répond à la question. Bleu : dernier canari. Gris : celui de "
-        "la semaine d'avant. Seuls les canaris complets (84 questions) sont comparés."
+    "Latence « réponse prête » par heure": _tip(
+        "`rag_answer_ready_ms` des lignes `rag_answered`, médiane et 95e percentile par heure.",
+        "chaque point porte sur l'heure qui le précède. Pas de point pour une heure sans question. "
+        "La ligne rouge marque l'objectif de 10 s.",
     ),
-    "Batch de nuit : questions demandées et reçues": (
-        "Un point par jour. Batch Mistral de 22 h 30 qui écrit les questions simulées du lendemain : "
-        "requêtes envoyées (demandées) et réponses réussies (reçues). Relevé toutes les 15 min par la "
-        "tâche rag-ionis-llm-batches à partir de l'API Mistral."
+    "Codes HTTP ≥ 400": _tip(
+        "toutes les lignes de l'API dont `status` ≥ 400, une courbe par code.",
+        "404 : page inexistante, surtout des robots qui cherchent des failles (`/api/v3/.env`, "
+        "`/api/phpinfo.php`…), sans danger. 429 : limite par IP atteinte avant que le RAG ne démarre "
+        "(une 11e question dans la même minute : « Trop de questions d'affilée »), la protection qui "
+        "marche. 502 : recherche élargie en échec (« Recherche élargie impossible. »). 503 : budget de "
+        "questions du jour épuisé, voulu. 500 : bug ou panne côté serveur.",
     ),
-    "Batch de nuit : heure d'envoi et de réception": (
-        "Un point par jour : heure de soumission du batch de nuit à Mistral et heure à laquelle "
-        "Mistral l'a terminé (heure de Paris)."
+    "Santé des conteneurs": _tip(
+        "`postgres_ok`, `api_ok` et `phoenix_ok`, une bande par conteneur.",
+        "vert : healthy. Rouge : check en échec, conteneur arrêté ou en démarrage. Vide : aucune ligne "
+        "reçue, la tâche ou l'envoi des logs est en panne.",
     ),
-    "Batch de jour : questions demandées et reçues": (
-        "Un point par jour. Batch Mistral de 12 h 30 qui écrit les relances des conversations "
-        "simulées : requêtes envoyées (demandées) et réponses réussies (reçues). Les relances sont "
-        "ensuite envoyées au RAG entre 16 h et 20 h."
+    "Upptime : accès depuis l'extérieur": _tip(
+        "champs `name`, `status`, `uptimeDay`, `uptimeWeek`, `uptimeMonth` et `timeDay` de `summary.json`.",
+        "disponibilité sur 24 h, 7 et 30 jours, et temps de réponse moyen sur 24 h, vus depuis Internet.",
     ),
-    "Batch de jour : heure d'envoi et de réception": (
-        "Un point par jour : heure de soumission du batch de jour à Mistral et heure à laquelle "
-        "Mistral l'a terminé (heure de Paris). Le simulateur ne lit le résultat qu'à 16 h."
+    "Dernier check Upptime": _tip(
+        "`last_run_epoch` de la dernière ligne de l'heure écoulée.",
+        "une heure ancienne veut dire que le tableau Upptime n'est plus à jour : GitHub retarde ou saute "
+        "ses lancements sur le plan gratuit.",
     ),
-    "Dernière mise à jour des vidéos": (
-        "Heure de la dernière mise à jour des vidéos terminée (chaque dimanche à 21 h 30) : la chaîne "
-        "YouTube est relue, puis les nouvelles vidéos sont transcrites et indexées."
+    "Dernière sauvegarde réussie": _tip(
+        "heure de la dernière ligne « Sauvegarde … terminée » des 30 derniers jours.",
+        "plus de 26 h veut dire qu'une nuit a sauté.",
     ),
-    "Nouvelles vidéos": "Vidéos apparues sur la chaîne YouTube lors de la dernière mise à jour.",
-    "Vidéos traitées": (
-        "Vidéos dont le traitement complet (transcription, découpage, indexation) s'est terminé lors "
-        "de la dernière mise à jour."
+    "Sauvegarde des dernières 26 h": _tip(
+        "nombre de lignes « terminée » des dernières 26 h.",
+        "vert si la sauvegarde de cette nuit a réussi. Rouge si elle a échoué ou n'a pas tourné "
+        "(timer arrêté, VPS éteint).",
     ),
-    "Erreurs (vidéos)": "Vidéos en erreur lors de la dernière mise à jour. Rouge dès 1.",
-    "Dernière mise à jour des stats": (
-        "Heure du dernier rafraîchissement des statistiques YouTube (vues, likes, commentaires). "
-        "Le timer passe chaque soir à 21 h et ne relance que si la dernière réussite date d'environ "
-        "3 jours (3 jours moins 1 h de marge)."
+    "Échecs sur 7 jours": _tip(
+        "lignes « Email alert sent » de l'alerte de sauvegarde, sur 7 jours.",
+        "un e-mail par sauvegarde en échec. Rouge dès 1.",
     ),
-    "Vidéos suivies": "Nombre de vidéos du corpus dont les statistiques ont été relevées.",
-    "Erreurs (stats)": "Vidéos en erreur lors du dernier rafraîchissement des statistiques. Rouge dès 1.",
-    "Historique des mises à jour du contenu": (
-        "30 derniers jours : résumé de chaque mise à jour des vidéos et des statistiques, passages "
-        "sautés (moins de 3 jours depuis la dernière réussite) et e-mails d'échec."
+    "Base Postgres": _tip(
+        "nombre d'octets de la ligne « postgres.dump : N octets » de la dernière sauvegarde.",
+        "vidéos, chunks et conversations. Une chute brutale signale une sauvegarde incomplète ou des "
+        "données perdues.",
     ),
-    "Dernière sauvegarde réussie": (
-        "Heure de la dernière ligne « Sauvegarde … terminée » écrite par la sauvegarde nocturne "
-        "(Postgres et Phoenix vers S3 Scaleway, chaque nuit entre 0 h 30 et 0 h 45)."
+    "Base Phoenix": _tip(
+        "nombre d'octets de la ligne « phoenix.db : N octets » de la dernière sauvegarde.",
+        "les traces Phoenix, le détail de chaque réponse du RAG.",
     ),
-    "Sauvegarde des dernières 26 h": (
-        "Vert si une sauvegarde s'est terminée dans les dernières 26 h. Rouge si elle a échoué ou "
-        "n'a pas tourné (timer arrêté, VPS éteint)."
+    "Dernier test de restauration": _tip(
+        "heure de la dernière ligne « Report recorded: restore », quel que soit son statut.",
+        "plus de 8 jours veut dire qu'un lundi a sauté.",
     ),
-    "Échecs sur 7 jours": (
-        "Nombre d'e-mails d'échec envoyés pour la sauvegarde sur 7 jours "
-        "(rag-ionis-notify-failure). Rouge dès 1."
+    "Test de restauration (8 j)": _tip(
+        "lignes « Report recorded: restore (ok) » des 8 derniers jours.",
+        "vert si la sauvegarde a pu être restaurée cette semaine. Rouge si le test a échoué "
+        "(`failed`), signalé une anomalie (`anomaly`) ou n'a pas tourné.",
     ),
-    "Base Postgres": "Taille du fichier postgres.dump envoyé lors de la dernière sauvegarde.",
-    "Base Phoenix": "Taille du fichier phoenix.db (traces) envoyé lors de la dernière sauvegarde.",
-    "Dernier test de restauration": (
-        "Heure du dernier test de restauration (chaque lundi à 1 h 15) : la dernière sauvegarde est "
-        "téléchargée et restaurée dans une base jetable pour vérifier qu'elle est utilisable."
+    "Dernière mise à jour des vidéos": _tip(
+        "heure de la dernière ligne « Mise a jour des videos terminee » des 30 derniers jours.",
+        "plus de 7 jours veut dire qu'un dimanche a sauté.",
     ),
-    "Test de restauration (8 j)": (
-        "Vert si un test de restauration a réussi dans les 8 derniers jours. Rouge s'il a échoué, "
-        "signalé une anomalie ou n'a pas tourné."
+    "Nouvelles vidéos": _tip(
+        "le nombre « N nouvelle(s) » de la dernière ligne de fin.",
+        "vidéos apparues sur la chaîne depuis la mise à jour précédente.",
     ),
-    "Historique des sauvegardes et des tests": (
-        "Une ligne par sauvegarde terminée, par test de restauration (ok, anomaly ou failed) et par "
-        "e-mail d'échec de sauvegarde, les plus récentes en haut. Limité à la durée de conservation "
-        "des logs dans Grafana Cloud."
+    "Vidéos traitées": _tip(
+        "le nombre « N pipeline(s) termine(s) » de la dernière ligne de fin.",
+        "vidéos maintenant interrogeables par le RAG.",
     ),
-    "Questions par heure": (
-        "Un point par heure : nombre de lignes « rag_answered » (répondues) et « rag_failed » "
-        "(en échec) de l'API pendant cette heure. Une heure sans question est à 0."
+    "Erreurs (vidéos)": _tip(
+        "le nombre « N erreur(s) » de la dernière ligne de fin.",
+        "vidéos absentes de la base car leur traitement a échoué. Rouge dès 1.",
     ),
-    "Latence « réponse prête » par heure": (
-        "Un point par heure, calculé sur les questions de cette heure : médiane (p50, la moitié des "
-        "réponses sont prêtes plus vite) et p95 (95 % plus vite) du champ rag_answer_ready_ms. "
-        "Pas de point pour une heure sans question. La ligne rouge marque l'objectif de 10 s."
+    "Dernière mise à jour des stats": _tip(
+        "heure de la dernière ligne « Mise a jour des stats terminee » des 30 derniers jours.",
+        "les passages sautés ne comptent pas : jusqu'à 3 jours d'ancienneté, c'est normal.",
     ),
-    "Recall du golden dataset (seuil 80 %)": (
-        "Ne vient pas des logs : lit l'historique des rapports (/api/monitoring/history). Part des "
-        "vidéos et des extraits attendus que la recherche retrouve sur le golden dataset, mesurée "
-        "les 1er et 15 du mois et à chaque déploiement qui touche la recherche."
+    "Vidéos suivies": _tip(
+        "le nombre « N video(s) » de la dernière ligne de fin.",
+        "vidéos du corpus dont les statistiques ont été relevées.",
     ),
-    "Fidélité des réponses (seuil 80 %)": (
-        "Ne vient pas des logs : lit l'historique des rapports (/api/monitoring/history). Note du "
-        "juge LLM sur les réponses de la veille (rapport de 4 h) et sur le canari du samedi : les "
-        "réponses s'appuient-elles bien sur les sources ?"
+    "Erreurs (stats)": _tip(
+        "le nombre « N erreur(s) » de la dernière ligne de fin.",
+        "vidéos dont les statistiques n'ont pas pu être lues. Rouge dès 1.",
     ),
-    "Codes HTTP ≥ 400": (
-        "Compte les lignes de log de l'API par valeur du champ status, pour tous les codes d'erreur "
-        "(400 et plus) : 404, 429, 500…"
+    "LLM juge : trafic réel (seuil 80 %)": _tip(
+        "série `traffic_faithfulness` (champs `traffic_faithfulness` et `traffic_relevance`).",
+        "fidélité : la réponse s'appuie sur les sources. Pertinence : elle répond à la question. La "
+        "zone rouge marque l'objectif de 80 % de fidélité ; sur le trafic, aucun rapport ne passe en "
+        "rouge pour autant.",
     ),
-    "Erreurs récentes (API et tâches)": (
-        "Lignes brutes de tous les services (API, base, Phoenix, tâches systemd) qui contiennent "
-        "traceback, un niveau error ou critical, « échec » ou « failed ». Les plus récentes en haut."
+    "Recall : dernier canari et semaine précédente": _tip(
+        "`canary_comparison.recall` (champs `current` et `previous`).",
+        "recall = part des vidéos (et des extraits) attendus que la recherche a retrouvés, en moyenne "
+        "par question. Bleu : dernier canari. Gris : la semaine d'avant. Mesuré depuis le 28/11 : la "
+        "comparaison apparaît à partir du 5/12.",
+    ),
+    "LLM juge : dernier canari et semaine précédente": _tip(
+        "`canary_comparison.judge` (champs `current` et `previous`).",
+        "fidélité : la réponse s'appuie sur les sources. Pertinence : elle répond à la question. Bleu : "
+        "dernier canari. Gris : la semaine d'avant. Seuls les canaris complets sont comparés.",
+    ),
+    CANARY_HISTORY_TITLE: _tip(
+        "série `faithfulness`, lignes où `canary_full_dataset` est vrai (champs `canary_faithfulness`, "
+        "`canary_relevance`, `canary_video_recall`, `canary_chunk_recall`).",
+        "un point par samedi. Les canaris partiels, qui posent d'autres questions, sont exclus. Une "
+        "courbe qui descend signale un changement dans le RAG. Recall mesuré depuis le 28/11. Sous "
+        "80 % de fidélité (zone rouge), le rapport du samedi passe en rouge.",
+    ),
+    "Batch de nuit : questions demandées et reçues": _tip(
+        "`requested` et `received` des lignes où `phase` = `nuit`, un point par jour.",
+        "demandées : requêtes envoyées. Reçues : réponses réussies. Un écart veut dire des questions "
+        "simulées perdues pour le lendemain.",
+    ),
+    "Batch de nuit : heure d'envoi et de réception": _tip(
+        "`sent_clock_s` et `received_clock_s` des lignes où `phase` = `nuit`, un point par jour.",
+        "heure de Paris de la soumission à Mistral et de la fin du batch.",
+    ),
+    "Batch de jour : questions demandées et reçues": _tip(
+        "`requested` et `received` des lignes où `phase` = `jour`, un point par jour.",
+        "demandées : requêtes envoyées. Reçues : réponses réussies. Un écart veut dire des relances "
+        "perdues.",
+    ),
+    "Batch de jour : heure d'envoi et de réception": _tip(
+        "`sent_clock_s` et `received_clock_s` des lignes où `phase` = `jour`, un point par jour.",
+        "heure de Paris de la soumission et de la fin. Un batch fini après 16 h arrive trop tard : le "
+        "simulateur lit le résultat à 16 h.",
     ),
 }
 
@@ -805,20 +1016,26 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
     loki = _loki(loki_uid)
     answered = f'{API} | rag_event="rag_answered"'
     ready = f'{answered} | json ready="rag_answer_ready_ms" | __error__="" | unwrap ready'
-    top = INFOS_HEIGHT
+    first = f'{answered} | json first="rag_ttft_ms" | __error__="" | unwrap first'
+    completed = f'{answered} | json completed="rag_completed_ms" | __error__="" | unwrap completed'
+    top = 0
     panels: list[dict[str, Any]] = [
         {
             "type": "text",
-            "title": "Infos",
-            "gridPos": {"x": 0, "y": 0, "w": 24, "h": INFOS_HEIGHT},
-            "options": {"mode": "markdown", "content": INFOS_MARKDOWN},
+            "title": "Alertes",
+            "gridPos": {"x": 0, "y": 0, "w": 24, "h": ALERTS_HEIGHT},
+            "options": {"mode": "markdown", "content": ALERTS_MARKDOWN},
         },
         _stat(loki_uid, "Questions répondues", f"sum(count_over_time({answered} [$__range]))", 0),
         _stat(loki_uid, "Questions en échec", f'sum(count_over_time({API} | rag_event="rag_failed" [$__range]))', 4, red_above=1),
-        _stat(loki_uid, "Réponses 5xx", f"sum(count_over_time({API} | status >= 500 [$__range]))", 8, red_above=1),
-        _stat(loki_uid, "Refusées (429)", f"sum(count_over_time({API} | status = 429 [$__range]))", 12, red_above=20),
-        _stat(loki_uid, "Réponse prête p50", f"quantile_over_time(0.5, {ready} [$__range]) by ()", 16, unit="ms", red_above=10_000),
-        _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 20, unit="ms", red_above=10_000),
+        # `action` is not extracted by Alloy: the query parses it from the JSON line.
+        _stat(loki_uid, "Abstentions", f'sum(count_over_time({answered} | json action="action" | action="abstain" [$__range]))', 8),
+        _stat(loki_uid, "Premier token p50", f"quantile_over_time(0.5, {first} [$__range]) by ()", 0, unit="ms"),
+        _stat(loki_uid, "Premier token p95", f"quantile_over_time(0.95, {first} [$__range]) by ()", 4, unit="ms"),
+        _stat(loki_uid, "Réponse prête p50", f"quantile_over_time(0.5, {ready} [$__range]) by ()", 8, unit="ms"),
+        _stat(loki_uid, "Réponse prête p95", f"quantile_over_time(0.95, {ready} [$__range]) by ()", 12, unit="ms"),
+        _stat(loki_uid, "Traitement terminé p50", f"quantile_over_time(0.5, {completed} [$__range]) by ()", 0, unit="ms"),
+        _stat(loki_uid, "Traitement terminé p95", f"quantile_over_time(0.95, {completed} [$__range]) by ()", 4, unit="ms"),
         _health_timeline(loki_uid, top + 4),
         _upptime_last_check(loki_uid),
         *_backup_panels(loki_uid),
@@ -863,20 +1080,14 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         panels += [
             _canary_comparison_panel(infinity_uid, "Recall : dernier canari et semaine précédente", "recall"),
             _canary_comparison_panel(infinity_uid, "LLM juge : dernier canari et semaine précédente", "judge"),
+            _canary_history_panel(infinity_uid),
         ]
         panels += [
             _quality_panel(
                 infinity_uid,
-                "Recall du golden dataset (seuil 80 %)",
-                "recall",
-                [("video_recall", "Recall vidéo"), ("chunk_recall", "Recall chunks")],
-                0,
-            ),
-            _quality_panel(
-                infinity_uid,
-                "Fidélité des réponses (seuil 80 %)",
-                "faithfulness",
-                [("canary_faithfulness", "Canari"), ("traffic_faithfulness", "Trafic réel")],
+                "LLM juge : trafic réel (seuil 80 %)",
+                "traffic_faithfulness",
+                [("traffic_faithfulness", "Fidélité"), ("traffic_relevance", "Pertinence")],
                 12,
             ),
         ]
@@ -888,19 +1099,6 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
             [_target(loki_uid, f"sum by (status) (count_over_time({API} | status >= 400 [$__interval]))", "{{status}}")],
             custom={"drawStyle": "bars", "fillOpacity": 60, "stacking": {"mode": "normal"}},
         ),
-        {
-            "type": "logs",
-            "title": "Erreurs récentes (API et tâches)",
-            "gridPos": {"x": 12, "y": top + 21 + HEALTH_ROW_HEIGHT, "w": 12, "h": 8},
-            "datasource": loki,
-            "targets": [
-                _target(
-                    loki_uid,
-                    '{app="rag-ionis"} |~ "(?i)traceback|\\"level\\": ?\\"(error|critical)\\"|échec|failed"',
-                )
-            ],
-            "options": {"showTime": True, "wrapLogMessage": True, "sortOrder": "Descending"},
-        },
     ]
     for panel in panels:
         if panel["title"] in PANEL_DESCRIPTIONS:
@@ -920,23 +1118,28 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
 # Collapsible rows of the dashboard: (row title, folded?, [(panel title, x, y, w, h)]).
 # y is relative to the top of the row; the row bars themselves are added by _group_in_rows.
 DASHBOARD_ROWS = [
-    ("Infos", False, [("Infos", 0, 0, 24, INFOS_HEIGHT)]),
     ("Trafic et latence", False, [
-        ("Questions répondues", 0, 0, 4, 4),
-        ("Questions en échec", 4, 0, 4, 4),
-        ("Réponses 5xx", 8, 0, 4, 4),
-        ("Refusées (429)", 12, 0, 4, 4),
-        ("Réponse prête p50", 16, 0, 4, 4),
-        ("Réponse prête p95", 20, 0, 4, 4),
-        ("Questions par heure", 0, 4, 12, 9),
-        ("Latence « réponse prête » par heure", 12, 4, 12, 9),
-        ("Codes HTTP ≥ 400", 0, 13, 24, 8),
+        ("Questions répondues", 0, 0, 8, 4),
+        ("Abstentions", 8, 0, 8, 4),
+        ("Questions en échec", 16, 0, 8, 4),
+        # The three timings of one answer, left to right in the order they happen.
+        ("Premier token p50", 0, 4, 4, 4),
+        ("Premier token p95", 4, 4, 4, 4),
+        ("Réponse prête p50", 8, 4, 4, 4),
+        ("Réponse prête p95", 12, 4, 4, 4),
+        ("Traitement terminé p50", 16, 4, 4, 4),
+        ("Traitement terminé p95", 20, 4, 4, 4),
+        ("Questions par heure", 0, 8, 12, 9),
+        ("Latence « réponse prête » par heure", 12, 8, 12, 9),
+        ("Codes HTTP ≥ 400", 0, 17, 24, 8),
     ]),
     ("Disponibilité", False, [
         ("Santé des conteneurs", 0, 0, 12, HEALTH_ROW_HEIGHT),
         ("Upptime : accès depuis l'extérieur", 12, 0, 9, HEALTH_ROW_HEIGHT),
         ("Dernier check Upptime", 21, 0, 3, HEALTH_ROW_HEIGHT),
-        ("Erreurs récentes (API et tâches)", 0, HEALTH_ROW_HEIGHT, 24, 8),
+    ]),
+    ("Qualité", True, [
+        ("LLM juge : trafic réel (seuil 80 %)", 0, 0, 24, 8),
     ]),
     ("Sauvegarde", False, [
         ("Dernière sauvegarde réussie", 0, 0, 4, 4),
@@ -946,21 +1149,22 @@ DASHBOARD_ROWS = [
         ("Base Phoenix", 14, 0, 3, 4),
         ("Dernier test de restauration", 17, 0, 3, 4),
         ("Test de restauration (8 j)", 20, 0, 4, 4),
-        ("Historique des sauvegardes et des tests", 0, 4, 24, 7),
     ]),
     ("Mise à jour du contenu", False, [
-        ("Dernière mise à jour des vidéos", 0, 0, 4, 4),
-        ("Nouvelles vidéos", 4, 0, 3, 4),
-        ("Vidéos traitées", 7, 0, 3, 4),
-        ("Erreurs (vidéos)", 10, 0, 3, 4),
-        ("Dernière mise à jour des stats", 13, 0, 4, 4),
-        ("Vidéos suivies", 17, 0, 4, 4),
-        ("Erreurs (stats)", 21, 0, 3, 4),
-        ("Historique des mises à jour du contenu", 0, 4, 24, 7),
+        ("Dernière mise à jour des vidéos", 0, 0, 6, 4),
+        ("Nouvelles vidéos", 6, 0, 6, 4),
+        ("Vidéos traitées", 12, 0, 6, 4),
+        ("Erreurs (vidéos)", 18, 0, 6, 4),
+    ]),
+    ("Mise à jour des statistiques", False, [
+        ("Dernière mise à jour des stats", 0, 0, 8, 4),
+        ("Vidéos suivies", 8, 0, 8, 4),
+        ("Erreurs (stats)", 16, 0, 8, 4),
     ]),
     ("Canari", False, [
         ("Recall : dernier canari et semaine précédente", 0, 0, 12, 8),
         ("LLM juge : dernier canari et semaine précédente", 12, 0, 12, 8),
+        (CANARY_HISTORY_TITLE, 0, 8, 24, 8),
     ]),
     # Grafana rows cannot nest: the night and day batches are the two lines of this row.
     ("LLM batches", False, [
@@ -969,10 +1173,7 @@ DASHBOARD_ROWS = [
         ("Batch de jour : questions demandées et reçues", 0, 7, 12, 7),
         ("Batch de jour : heure d'envoi et de réception", 12, 7, 12, 7),
     ]),
-    ("Qualité", True, [
-        ("Recall du golden dataset (seuil 80 %)", 0, 0, 12, 8),
-        ("Fidélité des réponses (seuil 80 %)", 12, 0, 12, 8),
-    ]),
+    ("Alertes", False, [("Alertes", 0, 0, 24, ALERTS_HEIGHT)]),
 ]
 
 
@@ -994,10 +1195,21 @@ def _group_in_rows(panels: list[dict[str, Any]]) -> list[dict[str, Any]]:
         result.append(row)
         y += 1
         children = []
+        header, header_h = ROW_HEADERS.get(title, ("", 0))
+        if header:
+            children.append({
+                "type": "text", "title": "", "transparent": True,
+                "gridPos": {"x": 0, "y": y, "w": 24, "h": header_h},
+                "options": {"mode": "markdown", "content": header},
+            })
+            y += header_h
         for panel_title, x, dy, w, h in present:
             if panel_title == "Santé des conteneurs" and "Upptime : accès depuis l'extérieur" not in by_title:
                 w = 21  # no Infinity: the health timeline also takes the Upptime table's place
             children.append({**by_title[panel_title], "gridPos": {"x": x, "y": y + dy, "w": w, "h": h}})
+        # Stable ids (row id * 100 + position): links and image renders target a panel by id.
+        for index, child in enumerate(children, start=1):
+            child["id"] = row["id"] * 100 + index
         if collapsed:
             row["panels"] = children
         else:
@@ -1052,7 +1264,7 @@ def ensure_infinity(grafana: Grafana, infinity_uid: str | None) -> str | None:
         return infinity_uid
     plugin = grafana.call("GET", f"/api/plugins/{INFINITY_TYPE}/settings", ok_missing=True)
     if plugin is None:
-        print("⚠ Plugin Infinity absent : dashboard sans les courbes de recall et de fidélité.", file=sys.stderr)
+        print("⚠ Plugin Infinity absent : dashboard sans le canari ni la courbe de fidélité.", file=sys.stderr)
         return None
     created = grafana.call(
         "POST",

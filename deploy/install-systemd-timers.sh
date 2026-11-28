@@ -25,7 +25,6 @@ units=(
   rag-ionis-stats.timer
   rag-ionis-videos.timer
   rag-ionis-quality.timer
-  rag-ionis-recall.timer
   rag-ionis-restore.timer
   rag-ionis-container-health.service
   rag-ionis-container-health.timer
@@ -38,7 +37,6 @@ timers=(
   rag-ionis-stats.timer
   rag-ionis-videos.timer
   rag-ionis-quality.timer
-  rag-ionis-recall.timer
   rag-ionis-restore.timer
   rag-ionis-container-health.timer
   rag-ionis-upptime-lastcheck.timer
@@ -96,6 +94,17 @@ install -d -m 0755 /var/lib/systemd/timers
 for timer in "${timers[@]}"; do
   stamp="/var/lib/systemd/timers/stamp-${timer}"
   [[ -e "${stamp}" ]] || touch "${stamp}"
+done
+
+# Timers retired from the repository: stop them and remove their unit on the VPS.
+retired_timers=(
+  rag-ionis-recall.timer
+)
+for timer in "${retired_timers[@]}"; do
+  if [[ -f "/etc/systemd/system/${timer}" ]]; then
+    systemctl disable --now "${timer}" || true
+    rm -f "/etc/systemd/system/${timer}" "/var/lib/systemd/timers/stamp-${timer}"
+  fi
 done
 
 systemctl daemon-reload

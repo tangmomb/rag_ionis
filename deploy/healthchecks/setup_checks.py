@@ -78,13 +78,6 @@ CHECKS: tuple[Check, ...] = (
         "Canari, LLM juge et rapport du matin (rag-ionis-quality.timer).",
     ),
     Check(
-        "rag-ionis-monitor-recall",
-        "Recall de prod",
-        "0 2 1,15 * *",
-        180,
-        "Recall du golden dataset sur la prod (rag-ionis-recall.timer).",
-    ),
-    Check(
         "rag-ionis-monitor-restore",
         "Test de restauration",
         "15 1 * * 1",

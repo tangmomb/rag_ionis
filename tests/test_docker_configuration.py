@@ -176,7 +176,6 @@ class VpsConfigurationTests(unittest.TestCase):
     def test_quality_monitoring_is_scheduled_and_deployed(self) -> None:
         monitor_unit = (SYSTEMD_DIR / "rag-ionis-monitor@.service").read_text(encoding="utf-8")
         quality_timer = (SYSTEMD_DIR / "rag-ionis-quality.timer").read_text(encoding="utf-8")
-        recall_timer = (SYSTEMD_DIR / "rag-ionis-recall.timer").read_text(encoding="utf-8")
         runner = (ROOT_DIR / "deploy" / "run-monitoring.sh").read_text(encoding="utf-8")
         installer = SYSTEMD_INSTALL_SCRIPT_PATH.read_text(encoding="utf-8")
         workflow = VPS_WORKFLOW_PATH.read_text(encoding="utf-8")
@@ -185,19 +184,19 @@ class VpsConfigurationTests(unittest.TestCase):
         self.assertIn("run-monitoring.sh %i", monitor_unit)
         self.assertIn("Unit=rag-ionis-monitor@quality.service", quality_timer)
         self.assertIn("Persistent=true", quality_timer)
-        self.assertIn("OnCalendar=*-*-01,15", recall_timer)
-        self.assertIn("Unit=rag-ionis-monitor@recall.service", recall_timer)
-        # The canary must never trace into the production Phoenix project, and
-        # the recall measurement must not trace at all.
+        # The twice-monthly recall run is retired: the weekly canary measures recall.
+        self.assertFalse((SYSTEMD_DIR / "rag-ionis-recall.timer").exists())
+        self.assertNotIn("\n  recall)", runner)
+        self.assertIn("retired_timers=(\n  rag-ionis-recall.timer", installer)
+        # The canary must never trace into the production Phoenix project.
         self.assertIn("PHOENIX_PROJECT_NAME=rag-ionis-canary", runner)
-        self.assertIn("PHOENIX_ENABLED=false", runner)
         self.assertIn("run --rm --no-deps", runner)
         restore_timer = (SYSTEMD_DIR / "rag-ionis-restore.timer").read_text(encoding="utf-8")
         self.assertIn("Unit=rag-ionis-monitor@restore.service", restore_timer)
         # The restore test never touches the production database.
         self.assertIn("rag-ionis-restore-test", runner)
         self.assertIn("pg_restore --no-owner --no-privileges", runner)
-        for timer in ("rag-ionis-quality.timer", "rag-ionis-recall.timer", "rag-ionis-restore.timer"):
+        for timer in ("rag-ionis-quality.timer", "rag-ionis-restore.timer"):
             self.assertIn(timer, installer)
         self.assertIn("rag-ionis-monitor@.service", installer)
         self.assertGreaterEqual(workflow.count("deploy/run-monitoring.sh"), 4)
@@ -232,7 +231,7 @@ class VpsConfigurationTests(unittest.TestCase):
         self.assertIn("CREATE TABLE IF NOT EXISTS monitoring.reports", recorder)
         # Values reach SQL only as psql variables, never concatenated.
         self.assertIn(":'metrics'::jsonb", recorder)
-        for kind in ("quality", "recall", "restore"):
+        for kind in ("quality", "restore"):
             self.assertIn(f"publish {kind} ", runner)
         self.assertIn("record_failure quality", runner)
         self.assertIn("record-report.sh recall_gate", workflow)

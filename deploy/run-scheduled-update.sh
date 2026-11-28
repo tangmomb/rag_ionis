@@ -48,6 +48,9 @@ if (( minimum_interval_seconds > 0 )) && [[ -f "${success_stamp}" ]]; then
   if (( age < minimum_interval_seconds )); then
     printf '%s update skipped: last successful run was %s seconds ago.\n' \
       "${update_type}" "${age}"
+    # Ligne JSONL lue par le dashboard Grafana.
+    printf '{"event":"update_skipped","update_type":"%s","age_s":%d,"minimum_interval_s":%d}\n' \
+      "${update_type}" "${age}" "${minimum_interval_seconds}"
     exit 0
   fi
 fi

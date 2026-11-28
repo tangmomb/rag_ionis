@@ -54,6 +54,10 @@ RESTORE = '{app="rag-ionis", unit="rag-ionis-monitor@restore.service"}'
 # Content updates (deploy/run-scheduled-update.sh): weekly videos, stats every 3 days.
 UPDATE_VIDEOS = '{app="rag-ionis", unit="rag-ionis-update@videos.service"}'
 UPDATE_STATS = '{app="rag-ionis", unit="rag-ionis-update@stats.service"}'
+# Transition from the free-text lines to JSONL (one compact object with an `event` field):
+# the panels read the JSON fields, `or` the old sentence while it is still in the 7- to
+# 30-day windows. LEGACY_* and the `legacy` arguments: à retirer après le 2027-01-05
+# (30 jours après un déploiement des lignes JSONL d'ici au 2026-12-06 ; sinon décaler).
 VIDEOS_SUMMARY = r"terminee: (?P<new>[0-9]+) nouvelle\(s\), (?P<done>[0-9]+) pipeline\(s\) termine\(s\), (?P<err>[0-9]+) erreur"
 STATS_SUMMARY = r"terminee: (?P<videos>[0-9]+) video\(s\), (?P<snaps>[0-9]+) snapshot\(s\), (?P<err>[0-9]+) erreur"
 # History panels look further back than the dashboard's 24 h: these tasks run weekly.
@@ -446,12 +450,31 @@ def _batch_panels(uid: str, phase: str, label: str) -> list[dict]:
     return [counts, times]
 
 
-def _last_line_time(selector: str, match: str, window: str) -> str:
-    """Timestamp (ms) of the last log line containing `match`, for a "x hours ago" stat."""
+def _event(selector: str, event: str, **fields: str) -> str:
+    """Log lines whose JSON `event` (and the given string fields) match."""
+    filters = "".join(f' | {name}="{value}"' for name, value in fields.items())
+    return f'{selector} | json | __error__="" | event="{event}"{filters}'
+
+
+def _last_line_time(lines: str, window: str) -> str:
+    """Timestamp (ms) of the last of `lines` (a LogQL log query), for a "x hours ago" stat."""
     return (
-        f'max_over_time({selector} |= "{match}" '
+        f"max_over_time({lines} "
         "| label_format ts=`{{ __timestamp__ | unixEpoch }}` "
-        f"| unwrap ts [{window}]) by () * 1000"
+        f"| unwrap ts [{window}]) by ()"
+    )
+
+
+def _last_time(new: str, legacy: str, window: str) -> str:
+    """_last_line_time of the JSONL lines, else of the old text lines (transition)."""
+    return f"({_last_line_time(new, window)} or {_last_line_time(legacy, window)}) * 1000"
+
+
+def _count(new: str, legacy: str, window: str) -> str:
+    """Number of JSONL lines, else of old text lines (transition), 0 if none."""
+    return (
+        f"sum(count_over_time({new} [{window}])) "
+        f"or sum(count_over_time({legacy} [{window}])) or vector(0)"
     )
 
 
@@ -497,50 +520,73 @@ def _value_stat(uid: str, title: str, expr: str, unit: str, no_value: str = "inc
 
 
 def _backup_panels(uid: str) -> list[dict]:
-    def size(file: str) -> str:
+    backup_done = _event(BACKUP, "backup_done")
+    legacy_done = f'{BACKUP} |= "terminée"'
+    restore = _event(RESTORE, "report_recorded", kind="restore")
+
+    def size(field: str, file: str) -> str:
+        legacy = f'{BACKUP} |= "{file} : " | regexp "{file} : (?P<size>[0-9]+) octets" | unwrap size'
         return (
-            f'last_over_time({BACKUP} |= "{file} : " | regexp "{file} : (?P<size>[0-9]+) octets" '
-            "| unwrap size [26h]) by ()"
+            f"last_over_time({backup_done} | unwrap {field} [26h]) by () "
+            f"or last_over_time({legacy} [26h]) by ()"
         )
 
     return [
-        _value_stat(uid, "Dernière sauvegarde réussie", _last_line_time(BACKUP, "terminée", "30d"), "dateTimeFromNow"),
+        _value_stat(uid, "Dernière sauvegarde réussie", _last_time(backup_done, legacy_done, "30d"), "dateTimeFromNow"),
         _status_stat(
-            uid, "Sauvegarde des dernières 26 h",
-            f'sum(count_over_time({BACKUP} |= "terminée" [26h])) or vector(0)',
+            uid, "Sauvegarde des dernières 26 h", _count(backup_done, legacy_done, "26h"),
             "réussie", "absente ou en échec",
         ),
         _value_stat(
             uid, "Échecs sur 7 jours",
-            f'sum(count_over_time({BACKUP_FAILURE} |= "Email alert sent" [7d])) or vector(0)',
+            _count(_event(BACKUP_FAILURE, "failure_email"), f'{BACKUP_FAILURE} |= "Email alert sent"', "7d"),
             "short", no_value="0", red_above=1,
         ),
-        _value_stat(uid, "Base Postgres", size("postgres.dump"), "decbytes"),
-        _value_stat(uid, "Base Phoenix", size("phoenix.db"), "decbytes"),
-        _value_stat(uid, "Dernier test de restauration", _last_line_time(RESTORE, "Report recorded: restore", "30d"), "dateTimeFromNow"),
+        _value_stat(uid, "Base Postgres", size("postgres_dump_bytes", "postgres.dump"), "decbytes"),
+        _value_stat(uid, "Base Phoenix", size("phoenix_db_bytes", "phoenix.db"), "decbytes"),
+        _value_stat(
+            uid, "Dernier test de restauration",
+            _last_time(restore, f'{RESTORE} |= "Report recorded: restore"', "30d"), "dateTimeFromNow",
+        ),
         _status_stat(
             uid, "Test de restauration (8 j)",
-            f'sum(count_over_time({RESTORE} |= "Report recorded: restore (ok)" [8d])) or vector(0)',
+            _count(f'{restore} | status="ok"', f'{RESTORE} |= "Report recorded: restore (ok)"', "8d"),
             "réussi", "absent ou en échec",
         ),
     ]
 
 
 def _content_update_panels(uid: str) -> list[dict]:
-    def last(selector: str, pattern: str, field: str) -> str:
+    videos = _event(UPDATE_VIDEOS, "videos_update")
+    stats = _event(UPDATE_STATS, "stats_update")
+
+    def last(lines: str, field: str, selector: str, pattern: str, legacy_field: str) -> str:
+        legacy = f'{selector} |= "terminee" | regexp `{pattern}` | unwrap {legacy_field}'
         return (
-            f'last_over_time({selector} |= "terminee" | regexp `{pattern}` '
-            f"| unwrap {field} [{HISTORY_WINDOW}]) by ()"
+            f"last_over_time({lines} | unwrap {field} [{HISTORY_WINDOW}]) by () "
+            f"or last_over_time({legacy} [{HISTORY_WINDOW}]) by ()"
         )
 
+    def last_video(field: str, legacy_field: str) -> str:
+        return last(videos, field, UPDATE_VIDEOS, VIDEOS_SUMMARY, legacy_field)
+
+    def last_stats(field: str, legacy_field: str) -> str:
+        return last(stats, field, UPDATE_STATS, STATS_SUMMARY, legacy_field)
+
     return [
-        _value_stat(uid, "Dernière mise à jour des vidéos", _last_line_time(UPDATE_VIDEOS, "terminee", HISTORY_WINDOW), "dateTimeFromNow"),
-        _value_stat(uid, "Nouvelles vidéos", last(UPDATE_VIDEOS, VIDEOS_SUMMARY, "new"), "short"),
-        _value_stat(uid, "Vidéos traitées", last(UPDATE_VIDEOS, VIDEOS_SUMMARY, "done"), "short"),
-        _value_stat(uid, "Erreurs (vidéos)", last(UPDATE_VIDEOS, VIDEOS_SUMMARY, "err"), "short", red_above=1),
-        _value_stat(uid, "Dernière mise à jour des stats", _last_line_time(UPDATE_STATS, "terminee", HISTORY_WINDOW), "dateTimeFromNow"),
-        _value_stat(uid, "Vidéos suivies", last(UPDATE_STATS, STATS_SUMMARY, "videos"), "short"),
-        _value_stat(uid, "Erreurs (stats)", last(UPDATE_STATS, STATS_SUMMARY, "err"), "short", red_above=1),
+        _value_stat(
+            uid, "Dernière mise à jour des vidéos",
+            _last_time(videos, f'{UPDATE_VIDEOS} |= "terminee"', HISTORY_WINDOW), "dateTimeFromNow",
+        ),
+        _value_stat(uid, "Nouvelles vidéos", last_video("new_videos", "new"), "short"),
+        _value_stat(uid, "Vidéos traitées", last_video("pipelines_completed", "done"), "short"),
+        _value_stat(uid, "Erreurs (vidéos)", last_video("errors", "err"), "short", red_above=1),
+        _value_stat(
+            uid, "Dernière mise à jour des stats",
+            _last_time(stats, f'{UPDATE_STATS} |= "terminee"', HISTORY_WINDOW), "dateTimeFromNow",
+        ),
+        _value_stat(uid, "Vidéos suivies", last_stats("videos_updated", "videos"), "short"),
+        _value_stat(uid, "Erreurs (stats)", last_stats("errors", "err"), "short", red_above=1),
     ]
 
 
@@ -656,19 +702,19 @@ EXAMPLE_UPPTIME_LASTCHECK = {
     "run_url": "https://github.com/tangmomb/status/actions/runs/46144622403",
 }
 
-# Real lines of the systemd tasks (plain text, not JSON), as written in their journal.
-EXAMPLE_BACKUP = (
-    "Sauvegarde 2026-11-27T2337Z terminée.",
-    "postgres.dump : 10473306 octets",
-    "phoenix.db : 204369920 octets",
-)
-EXAMPLE_RESTORE = ("Report recorded: restore (ok).",)
-EXAMPLE_BACKUP_FAILURE = ("Email alert sent for rag-ionis-backup.service.",)
-EXAMPLE_VIDEOS = ("Mise a jour des videos terminee: 0 nouvelle(s), 0 pipeline(s) termine(s), 0 erreur(s).",)
-EXAMPLE_STATS = (
-    "Mise a jour des stats terminee: 209 video(s), 209 snapshot(s), 0 erreur(s).",
-    "stats update skipped: last successful run was 172627 seconds ago.",
-)
+# JSONL lines of the systemd tasks, written next to their sentence for journalctl
+# (numbers from the last runs before the switch to JSONL).
+EXAMPLE_BACKUP = {
+    "event": "backup_done", "stamp": "2026-11-27T2337Z",
+    "postgres_dump_bytes": 10473306, "phoenix_db_bytes": 204369920,
+}
+EXAMPLE_RESTORE = {"event": "report_recorded", "kind": "restore", "status": "ok"}
+EXAMPLE_BACKUP_FAILURE = {"event": "failure_email", "unit": "rag-ionis-backup.service"}
+EXAMPLE_VIDEOS = {"event": "videos_update", "new_videos": 0, "pipelines_completed": 0, "errors": 0}
+EXAMPLE_STATS = {"event": "stats_update", "videos_updated": 209, "stats_snapshots": 209, "errors": 0}
+EXAMPLE_STATS_SKIPPED = {
+    "event": "update_skipped", "update_type": "stats", "age_s": 172627, "minimum_interval_s": 255600,
+}
 EXAMPLE_LLM_BATCH = {
     "event": "llm_batch", "phase": "nuit", "job_id": "e6969022-d7cf-4d99-bd3b-3af7eb7e24ea",
     "status": "SUCCESS", "requested": 30, "received": 30, "failed": 0,
@@ -677,21 +723,19 @@ EXAMPLE_LLM_BATCH = {
 }
 
 
-def _text_example(*lines: str) -> str:
-    """Plain-text log lines as a Markdown code block."""
-    return "```\n" + "\n".join(lines) + "\n```\n"
-
-
-def _log_example(line: dict[str, Any]) -> str:
-    """A log line as a Markdown JSON block, fields packed to fill the panel's width."""
-    fields = [json.dumps({key: value}, ensure_ascii=False)[1:-1] for key, value in line.items()]
-    rows: list[str] = []
-    for field in fields:
-        if rows and len(rows[-1]) + 2 + len(field) <= EXAMPLE_LINE_CHARS:
-            rows[-1] += ", " + field
-        else:
-            rows.append(field)
-    return "```json\n{" + ",\n ".join(rows) + "}\n```\n"
+def _log_example(*lines: dict[str, Any]) -> str:
+    """Log lines as one Markdown JSON block, each line's fields packed to fill the panel's width."""
+    blocks: list[str] = []
+    for line in lines:
+        fields = [json.dumps({key: value}, ensure_ascii=False)[1:-1] for key, value in line.items()]
+        rows: list[str] = []
+        for field in fields:
+            if rows and len(rows[-1]) + 2 + len(field) <= EXAMPLE_LINE_CHARS:
+                rows[-1] += ", " + field
+            else:
+                rows.append(field)
+        blocks.append("{" + ",\n ".join(rows) + "}")
+    return "```json\n" + "\n".join(blocks) + "\n```\n"
 
 PHOENIX_LINK = "[Phoenix](http://contabo:6006) via Tailscale (secours : `ssh -L 6006:127.0.0.1:6006 contabo`)"
 HEALTHCHECKS_LINK = "[Healthchecks](https://healthchecks.io/projects/)"
@@ -752,34 +796,34 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
     ),
     "Sauvegarde": (
         "- **Sauvegarde → log du serveur.** `rag-ionis-backup`, chaque nuit entre 0 h 30 et 0 h 45 : "
-        "Postgres et Phoenix vers le stockage S3 de Scaleway. Les panneaux lisent la ligne de fin (heure "
-        "en UTC dans le nom) et la taille de chaque fichier. Exemple (texte libre, sans convention : une ligne = une entrée) :\n"
-        f"{_text_example(*EXAMPLE_BACKUP)}"
+        "Postgres et Phoenix vers le stockage S3 de Scaleway. Les panneaux lisent la ligne de fin `backup_done` "
+        "(`stamp` en UTC) et la taille de chaque fichier. Exemple (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_BACKUP)}"
         "- **Test de restauration → log du serveur.** `rag-ionis-monitor@restore`, chaque lundi à 1 h 15 : "
-        "la dernière sauvegarde est restaurée dans une base jetable. Le panneau lit le statut en fin de "
-        "ligne (`ok`, `anomaly` ou `failed`). Exemple (texte libre, sans convention : une ligne = une entrée) :\n"
-        f"{_text_example(*EXAMPLE_RESTORE)}"
+        "la dernière sauvegarde est restaurée dans une base jetable. Le panneau lit `status` "
+        "(`ok`, `anomaly` ou `failed`). Exemple (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_RESTORE)}"
         "- **Échecs sur 7 jours → log du serveur.** Quand la sauvegarde échoue, "
-        "`rag-ionis-notify-failure` envoie l'e-mail avec la fin du journal et écrit (texte libre, sans convention ; aucun échec "
+        "`rag-ionis-notify-failure` envoie l'e-mail avec la fin du journal et écrit (log au format JSONL ; aucun échec "
         "récent, ligne type) :\n"
-        f"{_text_example(*EXAMPLE_BACKUP_FAILURE)}"
+        f"{_log_example(EXAMPLE_BACKUP_FAILURE)}"
         f"- Les deux tâches sont aussi suivies par {HEALTHCHECKS_LINK}.",
         12,
     ),
     "Mise à jour du contenu": (
         "- **Mise à jour des vidéos → log du serveur.** `rag-ionis-update@videos`, chaque dimanche à "
         "21 h 30 : relit la chaîne YouTube, puis transcrit, découpe et indexe les nouvelles vidéos. Les "
-        "panneaux lisent l'heure et les trois nombres de la ligne de fin. Exemple (texte libre, sans convention : une ligne = une entrée) :\n"
-        f"{_text_example(*EXAMPLE_VIDEOS)}"
+        "panneaux lisent l'heure et les trois nombres de la ligne de fin `videos_update`. Exemple (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_VIDEOS)}"
         f"- Tâche suivie par {HEALTHCHECKS_LINK} ; un échec envoie un e-mail avec la fin du journal.",
         5,
     ),
     "Mise à jour des statistiques": (
         "- **Statistiques YouTube → log du serveur.** `rag-ionis-update@stats`, chaque soir à 21 h : "
         "rafraîchit vues, likes et commentaires si la dernière réussite date d'environ 3 jours, sinon le "
-        "passage est sauté. Les panneaux lisent la ligne de fin ; un passage sauté écrit la seconde. "
-        "Exemple (texte libre, sans convention : une ligne = une entrée) :\n"
-        f"{_text_example(*EXAMPLE_STATS)}"
+        "passage est sauté. Les panneaux lisent la ligne de fin `stats_update` ; un passage sauté écrit "
+        "`update_skipped`. Exemple (log au format JSONL) :\n"
+        f"{_log_example(EXAMPLE_STATS, EXAMPLE_STATS_SKIPPED)}"
         f"- Tâche suivie par {HEALTHCHECKS_LINK} ; un échec envoie un e-mail avec la fin du journal.",
         5,
     ),
@@ -908,62 +952,62 @@ PANEL_DESCRIPTIONS = {
         "ses lancements sur le plan gratuit.",
     ),
     "Dernière sauvegarde réussie": _tip(
-        "heure de la dernière ligne « Sauvegarde … terminée » des 30 derniers jours.",
+        "heure de la dernière ligne `backup_done` des 30 derniers jours.",
         "plus de 26 h veut dire qu'une nuit a sauté.",
     ),
     "Sauvegarde des dernières 26 h": _tip(
-        "nombre de lignes « terminée » des dernières 26 h.",
+        "nombre de lignes `backup_done` des dernières 26 h.",
         "vert si la sauvegarde de cette nuit a réussi. Rouge si elle a échoué ou n'a pas tourné "
         "(timer arrêté, VPS éteint).",
     ),
     "Échecs sur 7 jours": _tip(
-        "lignes « Email alert sent » de l'alerte de sauvegarde, sur 7 jours.",
+        "lignes `failure_email` de l'alerte de sauvegarde, sur 7 jours.",
         "un e-mail par sauvegarde en échec. Rouge dès 1.",
     ),
     "Base Postgres": _tip(
-        "nombre d'octets de la ligne « postgres.dump : N octets » de la dernière sauvegarde.",
+        "`postgres_dump_bytes` de la dernière ligne `backup_done`.",
         "vidéos, chunks et conversations. Une chute brutale signale une sauvegarde incomplète ou des "
         "données perdues.",
     ),
     "Base Phoenix": _tip(
-        "nombre d'octets de la ligne « phoenix.db : N octets » de la dernière sauvegarde.",
+        "`phoenix_db_bytes` de la dernière ligne `backup_done`.",
         "les traces Phoenix, le détail de chaque réponse du RAG.",
     ),
     "Dernier test de restauration": _tip(
-        "heure de la dernière ligne « Report recorded: restore », quel que soit son statut.",
+        "heure de la dernière ligne `report_recorded` où `kind` = `restore`, quel que soit `status`.",
         "plus de 8 jours veut dire qu'un lundi a sauté.",
     ),
     "Test de restauration (8 j)": _tip(
-        "lignes « Report recorded: restore (ok) » des 8 derniers jours.",
+        "lignes `report_recorded` où `kind` = `restore` et `status` = `ok`, sur 8 jours.",
         "vert si la sauvegarde a pu être restaurée cette semaine. Rouge si le test a échoué "
         "(`failed`), signalé une anomalie (`anomaly`) ou n'a pas tourné.",
     ),
     "Dernière mise à jour des vidéos": _tip(
-        "heure de la dernière ligne « Mise a jour des videos terminee » des 30 derniers jours.",
+        "heure de la dernière ligne `videos_update` des 30 derniers jours.",
         "plus de 7 jours veut dire qu'un dimanche a sauté.",
     ),
     "Nouvelles vidéos": _tip(
-        "le nombre « N nouvelle(s) » de la dernière ligne de fin.",
+        "`new_videos` de la dernière ligne `videos_update`.",
         "vidéos apparues sur la chaîne depuis la mise à jour précédente.",
     ),
     "Vidéos traitées": _tip(
-        "le nombre « N pipeline(s) termine(s) » de la dernière ligne de fin.",
+        "`pipelines_completed` de la dernière ligne `videos_update`.",
         "vidéos maintenant interrogeables par le RAG.",
     ),
     "Erreurs (vidéos)": _tip(
-        "le nombre « N erreur(s) » de la dernière ligne de fin.",
+        "`errors` de la dernière ligne `videos_update`.",
         "vidéos absentes de la base car leur traitement a échoué. Rouge dès 1.",
     ),
     "Dernière mise à jour des stats": _tip(
-        "heure de la dernière ligne « Mise a jour des stats terminee » des 30 derniers jours.",
-        "les passages sautés ne comptent pas : jusqu'à 3 jours d'ancienneté, c'est normal.",
+        "heure de la dernière ligne `stats_update` des 30 derniers jours.",
+        "les passages sautés (`update_skipped`) ne comptent pas : jusqu'à 3 jours d'ancienneté, c'est normal.",
     ),
     "Vidéos suivies": _tip(
-        "le nombre « N video(s) » de la dernière ligne de fin.",
+        "`videos_updated` de la dernière ligne `stats_update`.",
         "vidéos du corpus dont les statistiques ont été relevées.",
     ),
     "Erreurs (stats)": _tip(
-        "le nombre « N erreur(s) » de la dernière ligne de fin.",
+        "`errors` de la dernière ligne `stats_update`.",
         "vidéos dont les statistiques n'ont pas pu être lues. Rouge dès 1.",
     ),
     "LLM juge : trafic réel (seuil 80 %)": _tip(

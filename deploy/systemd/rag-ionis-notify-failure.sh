@@ -16,3 +16,5 @@ printf '🔴 %s : échec de %s\n%s\n\n%s\n' \
   /usr/bin/python3 /usr/local/bin/rag-ionis-email.py "[RAG IONIS] Échec de ${unit}"
 
 printf 'Email alert sent for %s.\n' "${unit}"
+# Ligne JSONL lue par le dashboard Grafana ; json.dumps échappe le nom du service.
+/usr/bin/python3 -c 'import json, sys; print(json.dumps({"event": "failure_email", "unit": sys.argv[1]}, separators=(",", ":")))' "${unit}"

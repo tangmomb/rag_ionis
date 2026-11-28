@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Sauvegarde nocturne de rag_ionis (Contabo) vers le bucket S3 Scaleway du projet.
-# Installé dans /usr/local/bin/rag-ionis-backup.sh, lancé par rag-ionis-backup.timer.
+# Installé dans /usr/local/bin/rag-ionis-backup.sh par deploy/install-systemd-timers.sh,
+# lancé par rag-ionis-backup.timer.
 # Envoie la base Postgres (pg_dump -Fc) et la base SQLite de Phoenix sous
 # backups/rag_ionis/<date>/, puis supprime les sauvegardes de plus de 30 jours.
 # Restauration de la base :
@@ -49,6 +50,7 @@ os.remove(path)
 ' </dev/null | rclone rcat "${prefix}/${stamp}/phoenix.db"
 
 # Vérifie que les deux fichiers sont arrivés et ne sont pas vides.
+declare -A sizes
 for name in postgres.dump phoenix.db; do
   size="$(rclone size --json "${prefix}/${stamp}/${name}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["bytes"])')"
   if [[ "${size}" -lt 1024 ]]; then
@@ -56,8 +58,12 @@ for name in postgres.dump phoenix.db; do
     exit 1
   fi
   printf '%s : %s octets\n' "${name}" "${size}"
+  sizes["${name}"]="${size}"
 done
 
 rclone delete --min-age "${retention}" "${prefix}"
 rclone rmdirs --leave-root "${prefix}" 2>/dev/null || true
 printf 'Sauvegarde %s terminée.\n' "${stamp}"
+# Ligne JSONL lue par le dashboard Grafana (le texte au-dessus reste pour journalctl).
+printf '{"event":"backup_done","stamp":"%s","postgres_dump_bytes":%d,"phoenix_db_bytes":%d}\n' \
+  "${stamp}" "${sizes[postgres.dump]}" "${sizes[phoenix.db]}"

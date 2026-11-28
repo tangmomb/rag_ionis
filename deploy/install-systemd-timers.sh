@@ -72,6 +72,8 @@ done
 install -d -m 0700 /etc/rag-ionis
 # Le verrou sérialise la sauvegarde avec le test de restauration.
 if [[ -f "${backup_service}" ]]; then
+  # Le script de sauvegarde ; l'unité rag-ionis-backup.service reste créée à la main.
+  install -m 0755 "${unit_source_dir}/rag-ionis-backup.sh" /usr/local/bin/rag-ionis-backup.sh
   install -d -m 0755 /etc/systemd/system/rag-ionis-backup.service.d
   backup_lock=/var/lib/rag-ionis-monitoring/backup.lock
   backup_user="$(systemctl show -p User --value rag-ionis-backup.service)"

@@ -142,6 +142,9 @@ class VpsConfigurationTests(unittest.TestCase):
         self.assertIn("pipeline.update_videos", update_script)
         # Three days minus a margin, so the run on the third evening is not skipped.
         self.assertIn("3 * 24 * 60 * 60 - 60 * 60", update_script)
+        # A skipped run writes its sentence, then a JSONL line for Grafana.
+        skipped = update_script.split("update skipped: last successful run", 1)[1].split("exit 0", 1)[0]
+        self.assertIn('"event":"update_skipped"', skipped)
 
     def test_systemd_timers_are_persistent_and_installed_by_deployment(self) -> None:
         stats_timer = (SYSTEMD_DIR / "rag-ionis-stats.timer").read_text(encoding="utf-8")
@@ -172,6 +175,26 @@ class VpsConfigurationTests(unittest.TestCase):
         self.assertIn("rag-ionis-notify-failure@.service", installer)
         self.assertIn("rag-ionis-email.py", installer)
         self.assertIn("rag-ionis-backup.service.d/notify-failure.conf", installer)
+
+    def test_backup_script_is_versioned_and_installed(self) -> None:
+        script = (SYSTEMD_DIR / "rag-ionis-backup.sh").read_text(encoding="utf-8")
+        installer = SYSTEMD_INSTALL_SCRIPT_PATH.read_text(encoding="utf-8")
+
+        self.assertTrue(script.startswith("#!/usr/bin/env bash\n"))
+        self.assertIn("set -euo pipefail", script)
+        self.assertIn("pg_dump -Fc", script)
+        self.assertIn('rclone delete --min-age "${retention}"', script)
+        # Installed only where the backup unit exists (created by hand on the VPS).
+        backup_block = installer.split('if [[ -f "${backup_service}" ]]; then', 2)[2]
+        self.assertIn(
+            'install -m 0755 "${unit_source_dir}/rag-ionis-backup.sh" /usr/local/bin/rag-ionis-backup.sh',
+            backup_block,
+        )
+        # The text lines stay for journalctl; the JSONL line follows the final one.
+        self.assertIn("printf '%s : %s octets\\n'", script)
+        self.assertLess(script.index("Sauvegarde %s terminée."), script.index('"event":"backup_done"'))
+        # The JSONL line only runs once both sizes were checked.
+        self.assertLess(script.index('sizes["${name}"]'), script.index('"event":"backup_done"'))
 
     def test_quality_monitoring_is_scheduled_and_deployed(self) -> None:
         monitor_unit = (SYSTEMD_DIR / "rag-ionis-monitor@.service").read_text(encoding="utf-8")

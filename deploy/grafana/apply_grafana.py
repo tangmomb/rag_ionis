@@ -223,7 +223,7 @@ def _target(uid: str, expr: str, legend: str = "", instant: bool = False) -> dic
     }
 
 
-ALERTS_HEIGHT = 12
+ALERTS_HEIGHT = 15
 # Container health and Upptime share the row under the stats.
 HEALTH_ROW_HEIGHT = 6
 UPPTIME_SUMMARY_URL = "https://raw.githubusercontent.com/tangmomb/status/master/history/summary.json"
@@ -738,7 +738,21 @@ def _log_example(*lines: dict[str, Any]) -> str:
     return "```json\n" + "\n".join(blocks) + "\n```\n"
 
 PHOENIX_LINK = "[Phoenix](http://contabo:6006) via Tailscale (secours : `ssh -L 6006:127.0.0.1:6006 contabo`)"
-HEALTHCHECKS_LINK = "[Healthchecks](https://healthchecks.io/projects/)"
+# healthchecks.io: one page per check (login, then the check). The UUIDs come from
+# the API (deploy/healthchecks/setup_checks.py creates the checks by slug).
+HEALTHCHECKS_URL = "https://healthchecks.io/"
+HEALTHCHECK_UUIDS = {
+    "quality": "47888883-ffce-4cf7-834d-0a4e698b6c0d",
+    "backup": "29de2547-b51c-4221-a5d5-f7b112fe3e0c",
+    "restore": "ef637ec2-50e2-46ac-a061-5af85de7c64c",
+    "videos": "88b4fa96-2cdf-4d08-8b46-3552cf915ec8",
+    "stats": "70cca2fc-5a18-4e1d-bddd-5eed85db22ff",
+}
+
+
+def _healthcheck(name: str, text: str = "Healthchecks") -> str:
+    return f"[{text}](https://healthchecks.io/checks/{HEALTHCHECK_UUIDS[name]}/details/)"
+
 GOLDEN_DATASET_URL = (
     "https://docs.google.com/spreadsheets/d/1JtLiCc_nJ7mhCmA_AOgGuRQ0Eu4OFvT07KFsCWhu2DM/edit?gid=1961057140"
 )
@@ -770,11 +784,18 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
         "par le juge LLM (Mistral Large, en batch) les réponses de la veille, celles du site comme celles "
         "du trafic simulé. Le rapport est enregistré dans la table `monitoring.reports` ; le panneau le lit "
         "par l'API publique `/api/monitoring/history` (champs `traffic_faithfulness` et `traffic_relevance`). "
-        f"Rapport par e-mail, tâche suivie par {HEALTHCHECKS_LINK}.\n"
-        "- **Sans le canari** : ses 84 questions du samedi ne sont pas comptées ici. Elles sont tracées dans "
-        "un projet Phoenix à part (`rag-ionis-canary`), notées séparément, et ont leur propre groupe.\n"
+        f"Rapport par e-mail, tâche suivie par {_healthcheck('quality')}.\n"
+        "- **Fidélité ou pertinence ?** Le juge compare chaque réponse à deux choses. **Fidélité** "
+        "(`traffic_faithfulness`) : aux sources. La réponse ne dit-elle que ce que contiennent les extraits "
+        "de vidéos ? Elle repère les inventions. **Pertinence** (`traffic_relevance`) : à la question. La "
+        "réponse la traite-t-elle ? Elle repère les réponses à côté. Les deux sont indépendantes : résumer "
+        "fidèlement une vidéo sur le riz quand on demande les pâtes est fidèle mais hors sujet. Notes : 1, "
+        "0,5 ou 0, moyennées sur la journée.\n"
+        "- **Le graphique ci-dessous trace les deux**, une courbe chacune. La zone rouge à 80 % ne vaut que "
+        "pour la fidélité ; la pertinence n'a pas d'objectif.\n"
+        "- **Sans le canari** : ses 84 questions du samedi ne sont pas comptées ici.\n"
         f"- Notes et explications du juge : projet `rag-ionis` dans {PHOENIX_LINK}.",
-        4,
+        6,
     ),
     "Disponibilité": (
         "- **Docker → log du serveur.** Docker lance le healthcheck de Postgres, de l'API et de Phoenix "
@@ -800,22 +821,26 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
         "(`stamp` en UTC) et la taille de chaque fichier. Exemple (log au format JSONL) :\n"
         f"{_log_example(EXAMPLE_BACKUP)}"
         "- **Test de restauration → log du serveur.** `rag-ionis-monitor@restore`, chaque lundi à 1 h 15 : "
-        "la dernière sauvegarde est restaurée dans une base jetable. Le panneau lit `status` "
-        "(`ok`, `anomaly` ou `failed`). Exemple (log au format JSONL) :\n"
+        "la dernière sauvegarde est téléchargée et restaurée dans un Postgres jetable, sans toucher à la "
+        "prod. Contrôles : au moins 90 % des vidéos, chunks, transcriptions et messages de la prod ; base "
+        "Phoenix intègre (`PRAGMA integrity_check`) ; sauvegarde de moins de 36 h. Le temps de reprise est "
+        "mesuré. Aucune question n'est posée au RAG : le test prouve que les données sont là et lisibles, "
+        "pas que la recherche répond. Le panneau lit `status` : `ok`, `anomaly` (un contrôle échoue) ou "
+        "`failed` (le script plante). Exemple (log au format JSONL) :\n"
         f"{_log_example(EXAMPLE_RESTORE)}"
-        "- **Échecs sur 7 jours → log du serveur.** Quand la sauvegarde échoue, "
-        "`rag-ionis-notify-failure` envoie l'e-mail avec la fin du journal et écrit (log au format JSONL ; aucun échec "
-        "récent, ligne type) :\n"
-        f"{_log_example(EXAMPLE_BACKUP_FAILURE)}"
-        f"- Les deux tâches sont aussi suivies par {HEALTHCHECKS_LINK}.",
-        12,
+        "- **Échecs sur 7 jours** : une sauvegarde ratée n'écrit pas `backup_done` ; c'est "
+        "`rag-ionis-notify-failure` qui écrit alors une autre ligne, où `event` = `failure_email` et `unit` = "
+        "`rag-ionis-backup.service`. Le panneau compte ces lignes. Exemple et mécanisme dans le groupe Alertes.\n"
+        f"- Les deux tâches sont aussi suivies par Healthchecks : {_healthcheck('backup', 'sauvegarde')}, "
+        f"{_healthcheck('restore', 'test de restauration')}.",
+        10,
     ),
     "Mise à jour du contenu": (
         "- **Mise à jour des vidéos → log du serveur.** `rag-ionis-update@videos`, chaque dimanche à "
         "21 h 30 : relit la chaîne YouTube, puis transcrit, découpe et indexe les nouvelles vidéos. Les "
         "panneaux lisent l'heure et les trois nombres de la ligne de fin `videos_update`. Exemple (log au format JSONL) :\n"
         f"{_log_example(EXAMPLE_VIDEOS)}"
-        f"- Tâche suivie par {HEALTHCHECKS_LINK} ; un échec envoie un e-mail avec la fin du journal.",
+        f"- Tâche suivie par {_healthcheck('videos')} ; un échec envoie un e-mail avec la fin du journal.",
         5,
     ),
     "Mise à jour des statistiques": (
@@ -824,7 +849,7 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
         "passage est sauté. Les panneaux lisent la ligne de fin `stats_update` ; un passage sauté écrit "
         "`update_skipped`. Exemple (log au format JSONL) :\n"
         f"{_log_example(EXAMPLE_STATS, EXAMPLE_STATS_SKIPPED)}"
-        f"- Tâche suivie par {HEALTHCHECKS_LINK} ; un échec envoie un e-mail avec la fin du journal.",
+        f"- Tâche suivie par {_healthcheck('stats')} ; un échec envoie un e-mail avec la fin du journal.",
         5,
     ),
     "Canari": (
@@ -863,8 +888,13 @@ ALERTS_MARKDOWN = f"""Toutes les alertes arrivent par e-mail.
 | **Upptime** | site lent ou inaccessible depuis Internet |
 | **Beszel** | VPS injoignable ou saturé (CPU, RAM, disque) |
 
+**E-mail d'échec du VPS → log du serveur.** Quand la sauvegarde, le rapport qualité, le test de \
+restauration, une mise à jour ou le simulateur échoue, systemd lance `rag-ionis-notify-failure` : il \
+envoie l'e-mail avec la fin du journal et écrit une ligne. Exemple (log au format JSONL ; aucun échec \
+récent, ligne type) :
+{_log_example(EXAMPLE_BACKUP_FAILURE)}
 [Règles d'alerte Grafana](https://sincerecuttlefish806.grafana.net/alerting/list) · \
-[Healthchecks](https://healthchecks.io/projects/) · [statut Upptime](https://tangmomb.github.io/status/) · \
+[Healthchecks]({HEALTHCHECKS_URL}) · [statut Upptime](https://tangmomb.github.io/status/) · \
 [Beszel](https://monitor.tanguym.fr) · que faire : [runbook]({RUNBOOK_URL}) · \
 [FAQ](https://ionis.tanguym.fr/faq#maintenance-disponibilite)
 """
@@ -961,7 +991,7 @@ PANEL_DESCRIPTIONS = {
         "(timer arrêté, VPS éteint).",
     ),
     "Échecs sur 7 jours": _tip(
-        "lignes `failure_email` de l'alerte de sauvegarde, sur 7 jours.",
+        "lignes où `event` = `failure_email` et `unit` = `rag-ionis-backup.service`, sur 7 jours.",
         "un e-mail par sauvegarde en échec. Rouge dès 1.",
     ),
     "Base Postgres": _tip(
@@ -1162,7 +1192,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
 # Collapsible rows of the dashboard: (row title, folded?, [(panel title, x, y, w, h)]).
 # y is relative to the top of the row; the row bars themselves are added by _group_in_rows.
 DASHBOARD_ROWS = [
-    ("Trafic et latence", False, [
+    ("Trafic et latence", True, [
         ("Questions répondues", 0, 0, 8, 4),
         ("Abstentions", 8, 0, 8, 4),
         ("Questions en échec", 16, 0, 8, 4),
@@ -1177,7 +1207,7 @@ DASHBOARD_ROWS = [
         ("Latence « réponse prête » par heure", 12, 8, 12, 9),
         ("Codes HTTP ≥ 400", 0, 17, 24, 8),
     ]),
-    ("Disponibilité", False, [
+    ("Disponibilité", True, [
         ("Santé des conteneurs", 0, 0, 12, HEALTH_ROW_HEIGHT),
         ("Upptime : accès depuis l'extérieur", 12, 0, 9, HEALTH_ROW_HEIGHT),
         ("Dernier check Upptime", 21, 0, 3, HEALTH_ROW_HEIGHT),
@@ -1185,7 +1215,7 @@ DASHBOARD_ROWS = [
     ("Qualité", True, [
         ("LLM juge : trafic réel (seuil 80 %)", 0, 0, 24, 8),
     ]),
-    ("Sauvegarde", False, [
+    ("Sauvegarde", True, [
         ("Dernière sauvegarde réussie", 0, 0, 4, 4),
         ("Sauvegarde des dernières 26 h", 4, 0, 4, 4),
         ("Échecs sur 7 jours", 8, 0, 3, 4),
@@ -1194,30 +1224,30 @@ DASHBOARD_ROWS = [
         ("Dernier test de restauration", 17, 0, 3, 4),
         ("Test de restauration (8 j)", 20, 0, 4, 4),
     ]),
-    ("Mise à jour du contenu", False, [
+    ("Mise à jour du contenu", True, [
         ("Dernière mise à jour des vidéos", 0, 0, 6, 4),
         ("Nouvelles vidéos", 6, 0, 6, 4),
         ("Vidéos traitées", 12, 0, 6, 4),
         ("Erreurs (vidéos)", 18, 0, 6, 4),
     ]),
-    ("Mise à jour des statistiques", False, [
+    ("Mise à jour des statistiques", True, [
         ("Dernière mise à jour des stats", 0, 0, 8, 4),
         ("Vidéos suivies", 8, 0, 8, 4),
         ("Erreurs (stats)", 16, 0, 8, 4),
     ]),
-    ("Canari", False, [
+    ("Canari", True, [
         ("Recall : dernier canari et semaine précédente", 0, 0, 12, 8),
         ("LLM juge : dernier canari et semaine précédente", 12, 0, 12, 8),
         (CANARY_HISTORY_TITLE, 0, 8, 24, 8),
     ]),
     # Grafana rows cannot nest: the night and day batches are the two lines of this row.
-    ("LLM batches", False, [
+    ("LLM batches", True, [
         ("Batch de nuit : questions demandées et reçues", 0, 0, 12, 7),
         ("Batch de nuit : heure d'envoi et de réception", 12, 0, 12, 7),
         ("Batch de jour : questions demandées et reçues", 0, 7, 12, 7),
         ("Batch de jour : heure d'envoi et de réception", 12, 7, 12, 7),
     ]),
-    ("Alertes", False, [("Alertes", 0, 0, 24, ALERTS_HEIGHT)]),
+    ("Alertes", True, [("Alertes", 0, 0, 24, ALERTS_HEIGHT)]),
 ]
 
 

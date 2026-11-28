@@ -450,6 +450,14 @@ class DailyScheduleTest(unittest.TestCase):
                 result = quality.run_daily(args)
 
             judge.assert_called_once()
+            # A day of spans takes longer than get_spans' default 5 s timeout.
+            day_queries = [
+                call.kwargs for call in client.return_value.spans.get_spans.call_args_list
+                if "start_time" in call.kwargs
+            ]
+            self.assertTrue(day_queries)
+            for kwargs in day_queries:
+                self.assertEqual(kwargs.get("timeout"), quality.DAY_SPANS_TIMEOUT_SECONDS)
             self.assertEqual(result["metrics"]["traffic_judged"], 12)
             self.assertEqual("rag-ionis-canary" in judge.call_args.args[1], expected)
             if expected:

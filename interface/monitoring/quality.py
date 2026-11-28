@@ -46,6 +46,10 @@ JUDGE_BATCH_POLL_SECONDS = 10
 JUDGE_BATCH_ACTIVE_STATUSES = {"QUEUED", "RUNNING", "CANCELLATION_REQUESTED"}
 DAILY_JUDGE_DEADLINE_SECONDS = 165 * 60
 SPAN_LIMIT = 5_000
+# get_spans defaults to a 5 s read timeout. A whole day of spans from a growing Phoenix
+# database regularly takes longer (failed runs on 24, 26 and 28 November 2026).
+DAY_SPANS_TIMEOUT_SECONDS = 180
+TRACE_SPANS_TIMEOUT_SECONDS = 30
 
 FAITHFULNESS_SCORES = {"fidele": 1.0, "partiellement_fidele": 0.5, "non_fidele": 0.0}
 RELEVANCE_SCORES = {"pertinente": 1.0, "partiellement_pertinente": 0.5, "hors_sujet": 0.0}
@@ -378,7 +382,10 @@ def judge_traces(
         for trace_id in dict.fromkeys(trace_ids):
             try:
                 spans = client.spans.get_spans(
-                    project_identifier=project, trace_ids=[trace_id], limit=SPAN_LIMIT
+                    project_identifier=project,
+                    trace_ids=[trace_id],
+                    limit=SPAN_LIMIT,
+                    timeout=TRACE_SPANS_TIMEOUT_SECONDS,
                 )
                 item = judge_input_from_trace(spans)
             except Exception as exc:
@@ -688,6 +695,7 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         start_time=start,
         end_time=end,
         limit=SPAN_LIMIT,
+        timeout=DAY_SPANS_TIMEOUT_SECONDS,
     )
     root_spans = [span for span in root_spans if not span.get("parent_id")]
     llm_spans = client.spans.get_spans(
@@ -696,6 +704,7 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
         start_time=start,
         end_time=end,
         limit=SPAN_LIMIT,
+        timeout=DAY_SPANS_TIMEOUT_SECONDS,
     )
     traffic_cost_usd, _unpriced = estimated_cost_of_llm_spans(llm_spans)
     retrieval_cost_usd = retrieval_cost_of_spans(
@@ -707,6 +716,7 @@ def run_daily(args: argparse.Namespace) -> dict[str, Any]:
             start_time=start,
             end_time=end,
             limit=SPAN_LIMIT,
+            timeout=DAY_SPANS_TIMEOUT_SECONDS,
         )
     )
     answer_ready_ms = [

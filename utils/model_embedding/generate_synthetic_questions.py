@@ -85,16 +85,16 @@ def scenarios_from_videos(videos: list[VideoChunks], day: date, count: int) -> l
     ]
 
 
-def batch_request(scenario: dict[str, Any], *, max_tokens: int = 4096) -> dict[str, Any]:
+def batch_request(scenario: dict[str, Any]) -> dict[str, Any]:
     return chat_request(
         scenario["id"], SYSTEM_PROMPT, {"video": scenario["video"], "chunks": scenario["chunks"]},
-        max_tokens=max_tokens, response_type="text",
+        response_type="text",
     )
 
 
 def chat_request(
     custom_id: str, system_prompt: str, context: dict[str, Any], *,
-    max_tokens: int, response_type: str = "json_object",
+    response_type: str = "json_object",
 ) -> dict[str, Any]:
     return {
         "custom_id": custom_id,
@@ -104,8 +104,6 @@ def chat_request(
                 {"role": "user", "content": json.dumps(context, ensure_ascii=False)},
             ],
             "response_format": {"type": response_type},
-            "reasoning_effort": "low",
-            "max_tokens": max_tokens,
             "temperature": 0.7,
         },
     }
@@ -291,7 +289,7 @@ def generate_questions(client, day: date, video_dir: Path, count: int, directory
                     {**selection, "id": scenario["id"]}
                     for scenario, selection in zip(pending, sample(len(pending)))
                 ]
-            retry_requests = [batch_request(scenario, max_tokens=8192) for scenario in pending]
+            retry_requests = [batch_request(scenario) for scenario in pending]
         retry = run_batch(client, state, "retry_job_id", retry_requests, manifest, day)
         if retry.status == "SUCCESS":
             failures = collect_questions(client, retry, pending, questions)

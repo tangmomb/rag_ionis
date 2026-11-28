@@ -176,7 +176,7 @@ def generation_sources(response: dict[str, Any]) -> list[dict[str, Any]]:
     return response.get("sources", [])
 
 
-def followup_request(session: dict[str, Any], max_tokens: int) -> dict[str, Any]:
+def followup_request(session: dict[str, Any]) -> dict[str, Any]:
     turn = session["turns"][-1]
     response = turn["response"]
     chunks = []
@@ -193,10 +193,7 @@ def followup_request(session: dict[str, Any], max_tokens: int) -> dict[str, Any]
         "chunks_envoyes_par_le_systeme": list(dict.fromkeys(chunks)),
         "reponse_initiale": response["answer"],
     }
-    return chat_request(
-        session["id"], FOLLOWUP_PROMPT, context,
-        max_tokens=max_tokens,
-    )
+    return chat_request(session["id"], FOLLOWUP_PROMPT, context)
 
 
 def apply_followups(sessions, results) -> list[dict[str, Any]]:
@@ -223,10 +220,7 @@ def apply_followups(sessions, results) -> list[dict[str, Any]]:
 
 def followup_batch(client, state, manifest, day, number, attempt, sessions, *, wait=True, deadline=None):
     key = f"turn_{number}_job_{attempt}"
-    requests = [] if state.get(key) else [
-        followup_request(session, max_tokens=4096 if attempt == 1 else 8192)
-        for session in sessions
-    ]
+    requests = [] if state.get(key) else [followup_request(session) for session in sessions]
     return run_batch(
         client, state, key, requests, manifest, day, purpose="synthetic-rag-followups",
         wait=wait, deadline=deadline,

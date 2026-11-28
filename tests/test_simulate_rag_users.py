@@ -66,7 +66,7 @@ class SyntheticConversationTests(unittest.TestCase):
             ],
         }
         with patch("utils.model_embedding.simulate_rag_users.requests.get", return_value=response) as get:
-            request = followup_request(session, 4096)
+            request = followup_request(session)
 
         self.assertEqual(get.call_args.kwargs["params"], {"name": "generation", "trace_id": "trace"})
         self.assertEqual(json.loads(request["body"]["messages"][1]["content"]), {

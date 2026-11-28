@@ -27,11 +27,13 @@ Lancement depuis le poste de dev :
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
+from pathlib import Path
 from typing import Any
 
 FOLDER_UID = "rag-ionis"
@@ -638,6 +640,71 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
     )
 
 
+REPO_ROOT = Path(__file__).resolve().parents[2]
+NIGHT_PROMPT_TITLE = "Prompt du batch de nuit (questions du lendemain)"
+DAY_PROMPT_TITLE = "Prompt du batch de jour (relances)"
+
+
+def _source_constant(path: str, name: str) -> str:
+    """A string constant of a module, read without importing it (no Mistral or pipeline needed)."""
+    tree = ast.parse((REPO_ROOT / path).read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", None) == name for t in node.targets):
+            return ast.literal_eval(node.value)
+    raise ValueError(f"{name} introuvable dans {path}")
+
+
+def _batch_request_yaml(comment: str, prompt: str, user_comment: str, user_content: str,
+                        response_format: str) -> str:
+    """One Mistral Batch request of the simulator, as YAML. The prompt and the model are read from
+    the simulator's source; the other settings mirror chat_request() in generate_synthetic_questions."""
+    model = _source_constant("utils/model_embedding/generate_synthetic_questions.py", "MODEL")
+    indented = "\n".join(f"      {line}" if line else "" for line in prompt.strip().splitlines())
+    return (
+        f"# {comment}\n"
+        f"model: {model}\n"
+        "temperature: 0.7\n"
+        f"response_format: {response_format}\n"
+        "messages:\n"
+        "  - role: system\n"
+        "    content: |\n"
+        f"{indented}\n"
+        f"  - role: user  # {user_comment}\n"
+        f"    content: '{user_content}'\n"
+    )
+
+
+def _batch_prompt_panels() -> list[dict]:
+    night = _batch_request_yaml(
+        "Envoyée à 22 h 30, une requête par conversation simulée (30).",
+        _source_constant("utils/model_embedding/generate_synthetic_questions.py", "SYSTEM_PROMPT"),
+        "JSON : une vidéo tirée au sort par conversation",
+        '{"video": "<titre de la vidéo>", "chunks": ["<passage 1>", "<passage 2>", "…"]}',
+        "text",
+    )
+    day = _batch_request_yaml(
+        "Envoyée à 12 h 30, une requête par conversation encore ouverte (30 au plus).",
+        _source_constant("utils/model_embedding/simulate_rag_users.py", "FOLLOWUP_PROMPT"),
+        "JSON : l'échange du matin",
+        '{"question_initiale": "<question du matin>", "chunks_envoyes_par_le_systeme": '
+        '["<passage>", "…"], "reponse_initiale": "<réponse du RAG>"}',
+        "json_object",
+    )
+    return [
+        {
+            "type": "text",
+            "title": title,
+            "gridPos": {"x": 0, "y": 0, "w": 24, "h": 9},
+            "options": {
+                "mode": "code",
+                "code": {"language": "yaml", "showLineNumbers": False, "showMiniMap": False},
+                "content": content,
+            },
+        }
+        for title, content in ((NIGHT_PROMPT_TITLE, night), (DAY_PROMPT_TITLE, day))
+    ]
+
+
 CANARY_HISTORY_TITLE = "Canari dans le temps (seuil 80 %)"
 
 
@@ -876,14 +943,15 @@ ROW_HEADERS: dict[str, tuple[str, int]] = {
         3,
     ),
     "LLM batches": (
-        "- **Simulateur de trafic** : à 22 h 30, un batch Mistral écrit les questions du lendemain, posées "
-        "au RAG de 8 h à 12 h ; à 12 h 30, un second batch écrit les relances, envoyées de 16 h à 20 h.\n"
+        "- **Simulateur de trafic** : à 22 h 30, un batch Mistral écrit les 30 questions du lendemain "
+        "(une par conversation simulée), posées au RAG de 8 h à 12 h ; à 12 h 30, un second batch écrit "
+        "une relance par conversation (30 au plus), envoyées de 16 h à 20 h.\n"
         "- **Batchs → log du serveur.** Toutes les 15 min, `rag-ionis-llm-batches` relève l'état des "
         "batchs sur l'API Mistral et écrit une ligne JSON par batch ; les panneaux lisent `requested`, "
         "`received`, `sent_clock_s` et `received_clock_s` selon `phase` (`nuit` ou `jour`). "
         "[Console Mistral](https://console.mistral.ai/). Exemple (log au format JSONL) :\n"
         f"{_log_example(EXAMPLE_LLM_BATCH)}",
-        4,
+        5,
     ),
 }
 
@@ -1099,6 +1167,19 @@ PANEL_DESCRIPTIONS = {
         "heure de Paris de la soumission et de la fin. Un batch fini après 16 h arrive trop tard : le "
         "simulateur lit le résultat à 16 h.",
     ),
+    NIGHT_PROMPT_TITLE: _tip(
+        "`SYSTEM_PROMPT` et `MODEL` de `utils/model_embedding/generate_synthetic_questions.py`, lus dans "
+        "le code à chaque génération du dashboard.",
+        "ce que Mistral reçoit pour écrire chaque question du lendemain : le prompt système, puis le titre "
+        "et les passages d'une vidéo tirée au sort. Il renvoie une seule question, en texte brut.",
+    ),
+    DAY_PROMPT_TITLE: _tip(
+        "`FOLLOWUP_PROMPT` de `utils/model_embedding/simulate_rag_users.py`, lu dans le code à chaque "
+        "génération du dashboard.",
+        "ce que Mistral reçoit pour écrire la relance d'une conversation : la question du matin, les "
+        "passages envoyés par le RAG et sa réponse. Il renvoie {\"question\": \"…\"}, ou null si "
+        "l'utilisateur simulé s'arrête là.",
+    ),
 }
 
 
@@ -1132,6 +1213,7 @@ def dashboard(loki_uid: str, infinity_uid: str | None) -> dict[str, Any]:
         *_content_update_panels(loki_uid),
         *_batch_panels(loki_uid, "nuit", "Batch de nuit"),
         *_batch_panels(loki_uid, "jour", "Batch de jour"),
+        *_batch_prompt_panels(),
         _timeseries(
             "Questions par heure",
             {"x": 0, "y": top + 4 + HEALTH_ROW_HEIGHT, "w": 12, "h": 9},
@@ -1262,6 +1344,9 @@ DASHBOARD_ROWS = [
         ("Batch de nuit : heure d'envoi et de réception", 12, 0, 12, 7),
         ("Batch de jour : questions demandées et reçues", 0, 7, 12, 7),
         ("Batch de jour : heure d'envoi et de réception", 12, 7, 12, 7),
+        # Full width: the code editor does not wrap, half a row would scroll sideways.
+        (NIGHT_PROMPT_TITLE, 0, 14, 24, 9),
+        (DAY_PROMPT_TITLE, 0, 23, 24, 8),
     ]),
     ("Alertes", True, [("Alertes", 0, 0, 24, ALERTS_HEIGHT)]),
 ]

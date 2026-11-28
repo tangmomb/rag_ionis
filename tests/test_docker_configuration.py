@@ -144,7 +144,7 @@ class VpsConfigurationTests(unittest.TestCase):
         self.assertIn("3 * 24 * 60 * 60 - 60 * 60", update_script)
         # A skipped run writes its sentence, then a JSONL line for Grafana.
         skipped = update_script.split("update skipped: last successful run", 1)[1].split("exit 0", 1)[0]
-        self.assertIn('"event":"update_skipped"', skipped)
+        self.assertIn('"status":"skipped"', skipped)
 
     def test_systemd_timers_are_persistent_and_installed_by_deployment(self) -> None:
         stats_timer = (SYSTEMD_DIR / "rag-ionis-stats.timer").read_text(encoding="utf-8")
@@ -190,11 +190,11 @@ class VpsConfigurationTests(unittest.TestCase):
             'install -m 0755 "${unit_source_dir}/rag-ionis-backup.sh" /usr/local/bin/rag-ionis-backup.sh',
             backup_block,
         )
-        # The text lines stay for journalctl; the JSONL line follows the final one.
+        # The text lines stay for journalctl; the JSONL line is written by the EXIT trap.
         self.assertIn("printf '%s : %s octets\\n'", script)
-        self.assertLess(script.index("Sauvegarde %s terminée."), script.index('"event":"backup_done"'))
-        # The JSONL line only runs once both sizes were checked.
-        self.assertLess(script.index('sizes["${name}"]'), script.index('"event":"backup_done"'))
+        self.assertIn("Sauvegarde %s terminée.", script)
+        self.assertIn('line = {"event": "backup", "status": "ok" if code == "0" else "failed"}', script)
+        self.assertNotIn("backup_done", script)
 
     def test_quality_monitoring_is_scheduled_and_deployed(self) -> None:
         monitor_unit = (SYSTEMD_DIR / "rag-ionis-monitor@.service").read_text(encoding="utf-8")

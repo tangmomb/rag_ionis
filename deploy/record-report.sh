@@ -53,6 +53,3 @@ INSERT INTO monitoring.reports (kind, status, metrics, message)
 VALUES (:'kind', :'status', :'metrics'::jsonb, NULLIF(:'message', ''));
 SQL
 printf 'Report recorded: %s (%s).\n' "${kind}" "${status}"
-# Ligne JSONL lue par le dashboard Grafana ; kind et status sont validés plus haut,
-# ils ne contiennent ni guillemet ni antislash.
-printf '{"event":"report_recorded","kind":"%s","status":"%s"}\n' "${kind}" "${status}"

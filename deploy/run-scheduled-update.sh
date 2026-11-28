@@ -32,12 +32,30 @@ state_dir="${RAG_IONIS_UPDATE_STATE_DIR:-/var/lib/rag-ionis-updater}"
 lock_file="${RAG_IONIS_UPDATE_LOCK_FILE:-/run/lock/rag-ionis-update.lock}"
 success_stamp="${state_dir}/last-${update_type}-success"
 
+# Ligne JSONL lue par le dashboard Grafana : le module Python écrit `ok` ou `failed`.
+# En échec sans ligne du module (conteneur tué, image absente, verrou…), on l'écrit ici,
+# avec l'étape en cours. Le code de sortie ne change pas : systemd voit l'échec.
+event="${update_type}_update"
+step=env
+output_file=""
+on_exit() {
+  local code=$?
+  trap - EXIT
+  if (( code != 0 )) && ! grep -qs "\"event\":\"${event}\"" "${output_file:-/dev/null}"; then
+    printf '{"event":"%s","status":"failed","exit_code":%d,"step":"%s"}\n' "${event}" "${code}" "${step}"
+  fi
+  if [[ -n "${output_file}" ]]; then rm -f "${output_file}"; fi
+  exit "${code}"
+}
+trap on_exit EXIT
+
 [[ -f "${env_file}" ]] || {
   printf 'Production environment file not found: %s\n' "${env_file}" >&2
   exit 1
 }
 
 install -d -m 0755 "${state_dir}"
+step=lock
 exec 9>"${lock_file}"
 flock 9
 
@@ -48,9 +66,8 @@ if (( minimum_interval_seconds > 0 )) && [[ -f "${success_stamp}" ]]; then
   if (( age < minimum_interval_seconds )); then
     printf '%s update skipped: last successful run was %s seconds ago.\n' \
       "${update_type}" "${age}"
-    # Ligne JSONL lue par le dashboard Grafana.
-    printf '{"event":"update_skipped","update_type":"%s","age_s":%d,"minimum_interval_s":%d}\n' \
-      "${update_type}" "${age}" "${minimum_interval_seconds}"
+    printf '{"event":"%s","status":"skipped","age_s":%d,"minimum_interval_s":%d}\n' \
+      "${event}" "${age}" "${minimum_interval_seconds}"
     exit 0
   fi
 fi
@@ -64,6 +81,9 @@ compose=(
 )
 
 printf 'Starting scheduled %s update.\n' "${update_type}"
-"${compose[@]}" --profile jobs run --rm updater python -m "${module}"
+step=updater
+output_file="$(mktemp)"
+"${compose[@]}" --profile jobs run --rm updater python -m "${module}" | tee "${output_file}"
+step=stamp
 touch "${success_stamp}"
 printf 'Scheduled %s update completed successfully.\n' "${update_type}"

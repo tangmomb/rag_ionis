@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import json
 import os
 import re
@@ -118,39 +119,100 @@ class EmailTests(unittest.TestCase):
         self.assertEqual(message.get_content(), "🔴 Échec de la sauvegarde\n")
 
 
-def jsonl_printf(script: Path) -> str:
-    """The printf format of the script's JSONL line, without its trailing newline."""
-    match = re.search(r"""printf '(\{"event":[^']*)\\n'""", script.read_text(encoding="utf-8"))
-    assert match, f"no JSONL printf in {script.name}"
-    return match.group(1)
+def exit_line_code(script: Path, function: str) -> str:
+    """The Python heredoc that the script's EXIT trap `function` runs to write its JSONL line."""
+    body = script.read_text(encoding="utf-8").split(f"{function}() {{", 1)[1]
+    return body.split("<<'PY' || true\n", 1)[1].split("\nPY\n", 1)[0]
+
+
+def run_python(code: str, *args: str) -> str:
+    return subprocess.run(
+        [sys.executable, "-c", code, *args], capture_output=True, text=True, encoding="utf-8", check=True,
+        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
+    ).stdout.rstrip("\n")
 
 
 class TaskLogTests(unittest.TestCase):
-    """Each scheduled task writes, next to its sentence, one compact JSON line read by Grafana."""
+    """Each scheduled task writes one compact JSON line per run, ok or failed, read by Grafana."""
 
     def assert_line(self, line: str, example: dict) -> None:
         self.assertNotIn("\n", line)
-        self.assertNotIn(", ", line)  # compact: no space after the separators
         parsed = json.loads(line)
-        self.assertEqual(list(parsed), list(example))
+        # Compact: no space after the separators.
+        self.assertEqual(line, json.dumps(parsed, ensure_ascii=False, separators=(",", ":")))
+        self.assertEqual(parsed, example)
         for key, value in parsed.items():
             self.assertIs(type(value), type(example[key]), key)
 
-    def test_shell_tasks_write_typed_json_next_to_their_sentence(self) -> None:
-        cases = (
-            (SYSTEMD_DIR / "rag-ionis-backup.sh", "Sauvegarde %s terminée.",
-             ("2026-11-27T2337Z", 10473306, 204369920), grafana.EXAMPLE_BACKUP),
-            (ROOT_DIR / "deploy" / "record-report.sh", "Report recorded: %s (%s).",
-             ("restore", "ok"), grafana.EXAMPLE_RESTORE),
-            (ROOT_DIR / "deploy" / "run-scheduled-update.sh", "update skipped: last successful run",
-             ("stats", 172627, 255600), grafana.EXAMPLE_STATS_SKIPPED),
+    def test_backup_writes_its_line_on_exit_whatever_the_result(self) -> None:
+        script = SYSTEMD_DIR / "rag-ionis-backup.sh"
+        text = script.read_text(encoding="utf-8")
+        # The trap is set before any step, and keeps the exit code: systemd still sees the failure.
+        self.assertLess(text.index("trap on_exit EXIT"), text.index("cd \"${deploy_dir}\""))
+        self.assertIn('  exit "${code}"\n}', text)
+        self.assertIn("Sauvegarde %s terminée.", text)  # the sentence stays for journalctl
+        for step in ("postgres_dump", "phoenix_copy", "size_check", "retention"):
+            self.assertIn(f"step={step}\n", text)
+        code = exit_line_code(script, "on_exit")
+        self.assert_line(
+            run_python(code, "0", "retention", "2026-11-27T2337Z", "", "10473306", "204369920"),
+            grafana.EXAMPLE_BACKUP,
         )
-        for script, sentence, values, example in cases:
-            with self.subTest(script=script.name):
-                # The sentence stays: journalctl and the failure e-mails read it.
-                self.assertIn(sentence, script.read_text(encoding="utf-8"))
-                self.assert_line(jsonl_printf(script) % values, example)
-                self.assertEqual(json.loads(jsonl_printf(script) % values), example)
+        self.assert_line(
+            run_python(code, "1", "size_check", "2026-11-28T2337Z", "phoenix.db fait 12 octets", "0", "0"),
+            grafana.EXAMPLE_BACKUP_FAILED,
+        )
+
+    def test_restore_writes_its_line_on_exit_whatever_the_result(self) -> None:
+        script = ROOT_DIR / "deploy" / "run-monitoring.sh"
+        text = script.read_text(encoding="utf-8")
+        restore = text.split("\n  restore)\n", 1)[1]
+        self.assertLess(restore.index("trap restore_on_exit EXIT"), restore.index('exec 9>"${state_dir}/backup.lock"'))
+        # A later trap would replace it and lose the line.
+        self.assertEqual(restore.count("trap "), 2)  # `trap - EXIT` inside, then the trap itself
+        self.assertLess(restore.index("publish restore"), restore.index('restore_result="$('))
+        code = exit_line_code(script, "restore_on_exit")
+        summary = json.dumps({"status": "ok", "message": "", "metrics": {"total_seconds": 27, "problems": []}})
+        self.assert_line(run_python(code, "0", "report", "", "ok", "2026-11-22T2330Z", summary), grafana.EXAMPLE_RESTORE)
+        self.assert_line(
+            run_python(code, "1", "s3_download", "", "", "2026-11-29T2330Z", ""), grafana.EXAMPLE_RESTORE_FAILED
+        )
+        anomaly = json.dumps({"metrics": {"total_seconds": 30, "problems": ["vidéos : 1 restaurés pour 209 en prod"]}})
+        self.assertEqual(
+            json.loads(run_python(code, "0", "report", "", "anomaly", "2026-11-22T2330Z", anomaly)),
+            {"event": "restore", "status": "anomaly", "backup": "2026-11-22T2330Z", "total_seconds": 30,
+             "problems": ["vidéos : 1 restaurés pour 209 en prod"]},
+        )
+        # A failure after the report was computed (e-mail not sent) is still a failure.
+        self.assertEqual(json.loads(run_python(code, "1", "report", "", "ok", "x", summary))["status"], "failed")
+        # The generic report helper no longer writes a JSONL line of its own.
+        self.assertNotIn('"event"', (ROOT_DIR / "deploy" / "record-report.sh").read_text(encoding="utf-8"))
+
+    def test_update_wrapper_writes_skipped_and_the_failures_python_cannot(self) -> None:
+        text = (ROOT_DIR / "deploy" / "run-scheduled-update.sh").read_text(encoding="utf-8")
+        skipped = re.search(r"""printf '(\{"event":"%s","status":"skipped"[^']*)\\n'""", text).group(1)
+        self.assert_line(skipped % ("stats_update", 172627, 255600), grafana.EXAMPLE_STATS_SKIPPED)
+        failed = re.search(r"""printf '(\{"event":"%s","status":"failed"[^']*)\\n'""", text).group(1)
+        self.assertEqual(
+            json.loads(failed % ("videos_update", 137, "updater")),
+            {"event": "videos_update", "status": "failed", "exit_code": 137, "step": "updater"},
+        )
+        # Written only when the module wrote no line, from the container output kept by tee.
+        self.assertIn('| tee "${output_file}"', text)
+        self.assertIn('grep -qs "\\"event\\":\\"${event}\\"" "${output_file:-/dev/null}"', text)
+        self.assertLess(text.index("trap on_exit EXIT"), text.index('[[ -f "${env_file}" ]]'))
+        self.assertIn("update skipped: last successful run", text)
+
+    @unittest.skipIf(
+        os.name == "nt" or shutil.which("bash") is None or shutil.which("python3") is None, "bash POSIX requis"
+    )
+    def test_shell_traps_keep_the_exit_code(self) -> None:
+        backup = (SYSTEMD_DIR / "rag-ionis-backup.sh").read_text(encoding="utf-8")
+        head = backup[backup.index("set -euo pipefail"):backup.index("trap on_exit EXIT")] + "trap on_exit EXIT\n"
+        result = subprocess.run(["bash", "-c", head + "step=postgres_dump\nfalse\n"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(json.loads(result.stdout), {"event": "backup", "status": "failed", "exit_code": 1,
+                                                     "step": "postgres_dump"})
 
     def test_failure_email_line_escapes_the_unit_name(self) -> None:
         script = (SYSTEMD_DIR / "rag-ionis-notify-failure.sh").read_text(encoding="utf-8")
@@ -158,28 +220,46 @@ class TaskLogTests(unittest.TestCase):
         code = re.search(r"/usr/bin/python3 -c '([^']*)' \"\$\{unit\}\"", script).group(1)
         for unit in ("rag-ionis-backup.service", 'odd"unit\\x2d.service'):
             with self.subTest(unit=unit):
-                line = subprocess.run(
-                    [sys.executable, "-c", code, unit], capture_output=True, text=True, check=True
-                ).stdout.rstrip("\n")
-                self.assert_line(line, grafana.EXAMPLE_BACKUP_FAILURE)
+                line = run_python(code, unit)
                 self.assertEqual(json.loads(line), {"event": "failure_email", "unit": unit})
 
-    def test_content_updates_write_typed_json(self) -> None:
+    def test_content_updates_write_ok_or_failed_and_still_fail(self) -> None:
         sys.path.insert(0, str(ROOT_DIR))
         try:
-            from pipeline.update_stats import stats_update_event
-            from pipeline.update_videos import videos_update_event
+            from pipeline import update_stats, update_videos
+            from pipeline.support.task_events import failed_event
         finally:
             sys.path.remove(str(ROOT_DIR))
-        videos = videos_update_event({"new_videos": 0, "pipeline_videos_completed": 0, "errors_count": 0})
-        stats = stats_update_event({"videos_updated": 209, "stats_snapshots": 209, "errors_count": 0})
-        self.assert_line(json.dumps(videos, separators=(",", ":")), grafana.EXAMPLE_VIDEOS)
-        self.assert_line(json.dumps(stats, separators=(",", ":")), grafana.EXAMPLE_STATS)
-        self.assertEqual((videos, stats), (grafana.EXAMPLE_VIDEOS, grafana.EXAMPLE_STATS))
-        for module in ("update_videos", "update_stats"):
-            source = (ROOT_DIR / "pipeline" / f"{module}.py").read_text(encoding="utf-8")
-            self.assertIn("terminee: ", source)
-            self.assertIn('separators=(",", ":")', source)
+        cases = (
+            (update_videos, "run_videos_only", {"new_videos": 0, "pipeline_videos_completed": 0, "errors_count": 0},
+             grafana.EXAMPLE_VIDEOS, "terminee: 0 nouvelle(s)"),
+            (update_stats, "run_stats_only", {"videos_updated": 209, "stats_snapshots": 209, "errors_count": 0},
+             grafana.EXAMPLE_STATS, "terminee: 209 video(s)"),
+        )
+        for module, run, metrics, example, sentence in cases:
+            with self.subTest(module=module.__name__):
+                with patch.object(module, "load_project_env"), patch.object(module, run, return_value=metrics), \
+                        patch("sys.stdout", new_callable=io.StringIO) as out:
+                    module.main()
+                sentence_line, line = out.getvalue().splitlines()
+                self.assertIn(sentence, sentence_line)
+                self.assert_line(line, example)
+
+                error = RuntimeError('connection to server at "postgres" failed\nretry later')
+                with patch.object(module, "load_project_env"), patch.object(module, run, side_effect=error), \
+                        patch("sys.stdout", new_callable=io.StringIO) as out:
+                    with self.assertRaises(RuntimeError):  # the run still fails for systemd
+                        module.main()
+                self.assertEqual(json.loads(out.getvalue()), {
+                    "event": example["event"], "status": "failed", "exit_code": 1,
+                    "error": 'RuntimeError: connection to server at "postgres" failed retry later',
+                })
+        self.assertEqual(failed_event("videos_update", KeyboardInterrupt())["exit_code"], 130)
+        self.assertEqual(failed_event("videos_update", SystemExit(2))["exit_code"], 2)
+        self.assertIsNone(failed_event("videos_update", SystemExit(0)))
+        self.assertLessEqual(len(failed_event("videos_update", ValueError("x" * 500))["error"]), 200)
+        # The header's failed example has the fields of a real failed line.
+        self.assertEqual(list(grafana.EXAMPLE_VIDEOS_FAILED), list(failed_event("videos_update", ValueError())))
 
 
 class GrafanaTests(unittest.TestCase):
@@ -238,31 +318,36 @@ class GrafanaTests(unittest.TestCase):
 
         panels = {panel["title"]: panel for panel in flat(grafana.dashboard("loki-uid", None))}
         expected = {
-            "Dernière sauvegarde réussie": ('event="backup_done"', '|= "terminée"'),
-            "Sauvegarde des dernières 26 h": ('event="backup_done"', '|= "terminée"'),
-            "Échecs sur 7 jours": ('event="failure_email"', '|= "Email alert sent"'),
+            "Dernière sauvegarde réussie": ('(event="backup" and status="ok") or event="backup_done"', '|= "terminée"'),
+            "Sauvegarde des dernières 26 h": ('(event="backup" and status="ok")', '|= "terminée"'),
+            "Échecs sur 7 jours": ('event="backup" and status="failed"', '|= "Email alert sent"'),
             "Base Postgres": ("unwrap postgres_dump_bytes", "postgres.dump : (?P<size>"),
             "Base Phoenix": ("unwrap phoenix_db_bytes", "phoenix.db : (?P<size>"),
-            "Dernier test de restauration": ('event="report_recorded" | kind="restore"', "Report recorded: restore"),
-            "Test de restauration (8 j)": ('kind="restore" | status="ok"', "Report recorded: restore (ok)"),
-            "Dernière mise à jour des vidéos": ('event="videos_update"', '|= "terminee"'),
+            "Dernier test de restauration": ('(event="restore" or (event="report_recorded" and kind="restore"))',
+                                             "Report recorded: restore"),
+            "Test de restauration (8 j)": ('kind="restore")) | status="ok"', "Report recorded: restore (ok)"),
+            "Dernière mise à jour des vidéos": ('event="videos_update" and (status="ok" or status="")', '|= "terminee"'),
             "Nouvelles vidéos": ("unwrap new_videos", "unwrap new "),
             "Vidéos traitées": ("unwrap pipelines_completed", "unwrap done "),
-            "Erreurs (vidéos)": ('event="videos_update" | unwrap errors', "unwrap err "),
-            "Dernière mise à jour des stats": ('event="stats_update"', '|= "terminee"'),
+            "Erreurs (vidéos)": ('event="videos_update" and (status="ok" or status="") | unwrap errors', "unwrap err "),
+            "Dernière mise à jour des stats": ('event="stats_update" and (status="ok" or status="")', '|= "terminee"'),
             "Vidéos suivies": ("unwrap videos_updated", "unwrap videos "),
-            "Erreurs (stats)": ('event="stats_update" | unwrap errors', "unwrap err "),
+            "Erreurs (stats)": ('event="stats_update" and (status="ok" or status="") | unwrap errors', "unwrap err "),
         }
         for title, (new, legacy) in expected.items():
             with self.subTest(title=title):
                 expr = panels[title]["targets"][0]["expr"]
-                self.assertIn('| json | __error__="" | event=', expr)
+                self.assertIn('| json | __error__="" | ', expr)
                 self.assertIn(new, expr)
                 # Until the old sentences leave the 30-day windows (LEGACY comment).
                 self.assertIn(legacy, expr)
                 self.assertIn(" or ", expr)
                 # The JSONL query comes first: `or` keeps it when both have a value.
                 self.assertLess(expr.index("| json"), expr.index(legacy))
+        # One failure writes both its `failed` line and the e-mail line: counted once.
+        failures = panels["Échecs sur 7 jours"]["targets"][0]["expr"]
+        self.assertTrue(failures.startswith("max(label_replace("))
+        self.assertEqual(failures.count("label_replace("), 3)
 
     def test_task_row_headers_show_real_jsonl_lines(self) -> None:
         for title in ("Sauvegarde", "Mise à jour du contenu", "Mise à jour des statistiques"):
@@ -272,11 +357,15 @@ class GrafanaTests(unittest.TestCase):
                 self.assertNotIn("texte libre", header)
                 blocks = re.findall(r"```json\n(.*?)\n```", header, re.S)
                 self.assertTrue(blocks)
+                statuses = set()
                 for block in blocks:
                     for line in re.findall(r"^\{.*?\}$", block, re.S | re.M):
-                        self.assertIn("event", json.loads(line))
+                        statuses.add(json.loads(line)["status"])
                     for row in block.splitlines():
                         self.assertLessEqual(len(row), grafana.EXAMPLE_LINE_CHARS + 2)
+                # A success and the other outcome: failed, or skipped for the stats.
+                self.assertEqual(len(statuses), 2)
+                self.assertIn("ok", statuses)
 
     def test_pick_datasources_prefers_the_stack_logs(self) -> None:
         loki, infinity = grafana.pick_datasources(

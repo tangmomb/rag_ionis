@@ -9,6 +9,34 @@
 #     docker compose ... exec -T postgres sh -c 'pg_restore --clean --if-exists --single-transaction -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
 set -euo pipefail
 
+# Ligne JSONL lue par le dashboard Grafana, écrite à la sortie quel que soit le résultat :
+# `ok` avec les tailles, ou `failed` avec le code, l'étape en cours et une erreur courte.
+# Le code de sortie ne change pas : systemd voit l'échec (e-mail, Healthchecks).
+step=env
+error=""
+stamp=""
+declare -A sizes=()
+on_exit() {
+  local code=$?
+  trap - EXIT
+  python3 - "${code}" "${step}" "${stamp}" "${error}" "${sizes[postgres.dump]:-0}" "${sizes[phoenix.db]:-0}" <<'PY' || true
+import json, sys
+code, step, stamp, error, postgres_bytes, phoenix_bytes = sys.argv[1:7]
+line = {"event": "backup", "status": "ok" if code == "0" else "failed"}
+if stamp:
+    line["stamp"] = stamp
+if code == "0":
+    line.update(postgres_dump_bytes=int(postgres_bytes), phoenix_db_bytes=int(phoenix_bytes))
+else:
+    line.update(exit_code=int(code), step=step)
+    if error:
+        line["error"] = error
+print(json.dumps(line, ensure_ascii=False, separators=(",", ":")))
+PY
+  exit "${code}"
+}
+trap on_exit EXIT
+
 deploy_dir="${RAG_IONIS_DIR:-/srv/rag_ionis}"
 retention="${BACKUP_RETENTION:-30d}"
 cd "${deploy_dir}"
@@ -32,10 +60,12 @@ stamp="$(date -u +%Y-%m-%dT%H%MZ)"
 compose=(docker compose -f docker-compose.yml -f docker-compose.prod.yml --env-file .env.production)
 
 # Base Postgres : instantané cohérent, format custom (compressé).
+step=postgres_dump
 "${compose[@]}" exec -T postgres sh -c 'pg_dump -Fc -U "$POSTGRES_USER" "$POSTGRES_DB"' </dev/null \
   | rclone rcat "${prefix}/${stamp}/postgres.dump"
 
 # Phoenix (traces) : copie SQLite cohérente via l'API backup, le conteneur n'a ni cat ni sh.
+step=phoenix_copy
 "${compose[@]}" exec -T phoenix python -c '
 import os, sqlite3, sys, tempfile
 path = tempfile.mktemp(suffix=".db")
@@ -50,20 +80,19 @@ os.remove(path)
 ' </dev/null | rclone rcat "${prefix}/${stamp}/phoenix.db"
 
 # Vérifie que les deux fichiers sont arrivés et ne sont pas vides.
-declare -A sizes
+step=size_check
 for name in postgres.dump phoenix.db; do
   size="$(rclone size --json "${prefix}/${stamp}/${name}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["bytes"])')"
   if [[ "${size}" -lt 1024 ]]; then
     printf 'Sauvegarde suspecte : %s fait %s octets.\n' "${name}" "${size}" >&2
+    error="${name} fait ${size} octets"
     exit 1
   fi
   printf '%s : %s octets\n' "${name}" "${size}"
   sizes["${name}"]="${size}"
 done
 
+step=retention
 rclone delete --min-age "${retention}" "${prefix}"
 rclone rmdirs --leave-root "${prefix}" 2>/dev/null || true
 printf 'Sauvegarde %s terminée.\n' "${stamp}"
-# Ligne JSONL lue par le dashboard Grafana (le texte au-dessus reste pour journalctl).
-printf '{"event":"backup_done","stamp":"%s","postgres_dump_bytes":%d,"phoenix_db_bytes":%d}\n' \
-  "${stamp}" "${sizes[postgres.dump]}" "${sizes[phoenix.db]}"

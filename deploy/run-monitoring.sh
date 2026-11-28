@@ -109,8 +109,42 @@ runpy.run_path("/tmp/rag-ionis-quality.py", run_name="__main__")
       "$(printf '%s\n' "${result}" | json_field message)"
     ;;
   restore)
+    # Ligne JSONL lue par le dashboard Grafana, écrite à la sortie quel que soit le résultat :
+    # `ok` ou `anomaly` (le rapport), sinon `failed` avec le code, l'étape et une erreur courte.
+    # Le code de sortie ne change pas : systemd voit l'échec (e-mail, Healthchecks).
+    restore_step=lock
+    restore_error=""
+    restore_result=""
+    restore_on_exit() {
+      local code=$?
+      trap - EXIT
+      cleanup
+      python3 - "${code}" "${restore_step}" "${restore_error}" "${restore_result}" "${latest:-}" \
+        "${summary:-}" <<'PY' || true
+import json, sys
+code, step, error, result, backup, summary = sys.argv[1:7]
+line = {"event": "restore", "status": result if code == "0" and result else "failed"}
+if backup:
+    line["backup"] = backup
+if line["status"] == "failed":
+    line.update(exit_code=int(code), step=step)
+    if error:
+        line["error"] = error
+else:
+    metrics = json.loads(summary)["metrics"]
+    line.update(total_seconds=metrics["total_seconds"], problems=metrics["problems"])
+print(json.dumps(line, ensure_ascii=False, separators=(",", ":")))
+PY
+      exit "${code}"
+    }
+    trap restore_on_exit EXIT
     exec 9>"${state_dir}/backup.lock"
-    flock -w 2700 9 || { printf 'Backup is still running. Restore test stopped.\n' >&2; exit 1; }
+    flock -w 2700 9 || {
+      printf 'Backup is still running. Restore test stopped.\n' >&2
+      restore_error="sauvegarde toujours en cours"
+      exit 1
+    }
+    restore_step=s3_list
     # Restaure la dernière sauvegarde S3 dans un PostgreSQL jetable, compare son
     # contenu à la prod et vérifie la base Phoenix : une sauvegarde n'est prouvée
     # que restaurée. Mesure aussi la durée de reprise (RTO).
@@ -126,11 +160,16 @@ runpy.run_path("/tmp/rag-ionis-quality.py", run_name="__main__")
     prefix="scw:${S3_BUCKET_NAME}/backups/rag_ionis"
     latest="$(rclone lsf --dirs-only "${prefix}" | sort | tail -1)"
     latest="${latest%/}"
-    [[ -n "${latest}" ]] || { printf 'No backup found under %s\n' "${prefix}" >&2; exit 1; }
+    [[ -n "${latest}" ]] || {
+      printf 'No backup found under %s\n' "${prefix}" >&2
+      restore_error="aucune sauvegarde dans S3"
+      exit 1
+    }
 
     container="rag-ionis-restore-test"
+    # Appelé par restore_on_exit.
     cleanup() { docker rm -f "${container}" >/dev/null 2>&1 || true; rm -rf "${workdir}"; }
-    trap cleanup EXIT
+    restore_step=container_start
     restore_test_started=$SECONDS
     docker rm -f "${container}" >/dev/null 2>&1 || true
     # Même image que la prod, mémoire plafonnée : le VPS est partagé.
@@ -141,8 +180,10 @@ runpy.run_path("/tmp/rag-ionis-quality.py", run_name="__main__")
       docker exec "${container}" pg_isready -h 127.0.0.1 -U postgres -d restore >/dev/null 2>&1 && break
       sleep 1
     done
+    restore_step=s3_download
     rclone copyto "${prefix}/${latest}/postgres.dump" "${workdir}/postgres.dump"
     rclone copyto "${prefix}/${latest}/phoenix.db" "${workdir}/phoenix.db"
+    restore_step=pg_restore
     restore_started=$SECONDS
     # Sans propriétaires ni droits : les rôles de la prod n'existent pas ici.
     set +e
@@ -152,6 +193,7 @@ runpy.run_path("/tmp/rag-ionis-quality.py", run_name="__main__")
     set -e
     restore_seconds=$((SECONDS - restore_started))
 
+    restore_step=compare
     count_sql="SELECT (SELECT count(*) FROM data.videos) || ' ' || (SELECT count(*) FROM data.chunks) || ' ' || (SELECT count(*) FROM data.transcripts) || ' ' || (SELECT count(*) FROM chat.messages)"
     restored_counts="$(docker exec "${container}" psql -At -U postgres -d restore -c "${count_sql}" 2>/dev/null || true)"
     prod_counts="$("${compose[@]}" exec -T postgres sh -c 'psql -At -U "$POSTGRES_USER" "$POSTGRES_DB" -c "$1"' sh "${count_sql}" </dev/null)"
@@ -218,9 +260,11 @@ metrics = {
 print(json.dumps({"status": "anomaly" if problems else "ok", "message": "\n".join(lines), "metrics": metrics}, ensure_ascii=False))
 PY
 )"
+    restore_step=report
     publish restore "$(printf '%s\n' "${summary}" | json_field status)" \
       "$(printf '%s\n' "${summary}" | json_field metrics)" \
       "$(printf '%s\n' "${summary}" | json_field message)"
+    restore_result="$(printf '%s\n' "${summary}" | json_field status)"
     ;;
   *)
     printf 'Unknown monitoring task: %s (expected quality or restore)\n' "${task}" >&2

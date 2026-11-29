@@ -146,8 +146,8 @@ class CommandBuilderTests(unittest.TestCase):
         self.assertIn('docker-compose.prod.yml', source)
         self.assertIn('scp -i', source)
         # The deployment lives in /srv/rag_ionis since 2026-11-09, not in the home directory.
-        self.assertIn('ubuntu@95.111.224.166:/srv/rag_ionis/.env.production', source)
-        self.assertNotIn('ubuntu@95.111.224.166:rag_ionis/.env.production', source)
+        self.assertIn('ubuntu@77.216.149.21:/srv/rag_ionis/.env.production', source)
+        self.assertNotIn('ubuntu@77.216.149.21:rag_ionis/.env.production', source)
         # rag_ionis left the Infomaniak VPS for Contabo on 2026-11-08.
         self.assertNotIn('179.237.98.117', source)
         self.assertIn('.env.production', source)

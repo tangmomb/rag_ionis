@@ -5,7 +5,8 @@ pourrait vider le budget en quelques minutes. Trois compteurs, partagés par les
 workers uvicorn via PostgreSQL :
 
 - par IP et par minute (rafales) ;
-- par IP et par jour (usage abusif) ;
+- par IP et par jour (usage abusif), sauf pour les IP de RAG_RATE_LIMIT_EXEMPT_IPS
+  (le propriétaire du site : adresses ou réseaux CIDR séparés par des virgules) ;
 - global par jour : le budget quotidien converti en nombre de questions à partir
   du coût moyen mesuré par les expériences Phoenix.
 
@@ -24,7 +25,7 @@ import re
 import sys
 from dataclasses import dataclass
 from datetime import datetime, time as day_time, timedelta, timezone
-from ipaddress import ip_address
+from ipaddress import ip_address, ip_network
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -56,7 +57,7 @@ SCHEMA_SQL = (
 @dataclass(frozen=True)
 class Limits:
     per_minute: int
-    per_day: int
+    per_day: int | None  # None: no daily limit for this address
     global_per_day: int
 
 
@@ -90,10 +91,27 @@ def enabled() -> bool:
     return os.getenv("RAG_IONIS_ENV", "").strip().lower() == "production"
 
 
+def is_exempt(client_ip: str | None) -> bool:
+    """True when client_ip is in RAG_RATE_LIMIT_EXEMPT_IPS (addresses or CIDR networks)."""
+    if not client_ip:
+        return False
+    try:
+        address = ip_address(client_ip)
+    except ValueError:
+        return False
+    for entry in os.getenv("RAG_RATE_LIMIT_EXEMPT_IPS", "").split(","):
+        try:
+            if entry.strip() and address in ip_network(entry.strip(), strict=False):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def limits_from_env(client_ip: str | None = None) -> Limits:
     budget = _env_number("RAG_DAILY_BUDGET_USD", DEFAULT_DAILY_BUDGET_USD)
     cost = _env_number("RAG_COST_PER_QUESTION_USD", DEFAULT_COST_PER_QUESTION_USD)
-    per_day = int(_env_number("RAG_RATE_LIMIT_PER_DAY", DEFAULT_PER_DAY))
+    per_day: int | None = int(_env_number("RAG_RATE_LIMIT_PER_DAY", DEFAULT_PER_DAY))
     vps_ip = os.getenv("RAG_RATE_LIMIT_VPS_IP", "").strip()
     if vps_ip and client_ip:
         try:
@@ -102,6 +120,8 @@ def limits_from_env(client_ip: str | None = None) -> Limits:
             is_vps = False
         if is_vps:
             per_day = int(_env_number("RAG_RATE_LIMIT_VPS_PER_DAY", DEFAULT_VPS_PER_DAY))
+    if is_exempt(client_ip):
+        per_day = None
     return Limits(
         per_minute=int(_env_number("RAG_RATE_LIMIT_PER_MINUTE", DEFAULT_PER_MINUTE)),
         per_day=per_day,
@@ -143,7 +163,7 @@ def evaluate(counts: dict[str, int], limits: Limits, windows: Windows) -> Reject
             "Le RAG a atteint son budget de questions pour aujourd'hui. Réessaie demain.",
             windows.next_day_seconds,
         )
-    if counts.get("day", 0) > limits.per_day:
+    if limits.per_day is not None and counts.get("day", 0) > limits.per_day:
         return Rejection(
             429,
             f"Limite de {limits.per_day} questions par jour atteinte. Réessaie demain.",

@@ -73,6 +73,22 @@ class ConfigurationTest(unittest.TestCase):
         self.assertIsNone(rate_limit.evaluate({"day": 100}, vps, windows))
         self.assertEqual(rate_limit.evaluate({"day": 101}, vps, windows).status_code, 429)
 
+    def test_exempt_addresses_have_no_daily_limit_but_keep_the_others(self) -> None:
+        with mock.patch.dict(os.environ, {
+            "RAG_RATE_LIMIT_PER_DAY": "30",
+            "RAG_RATE_LIMIT_EXEMPT_IPS": "203.0.113.7, 2001:db8:1::/64, not-an-ip",
+        }):
+            single = rate_limit.limits_from_env("203.0.113.7")
+            network = rate_limit.limits_from_env("2001:db8:1::abcd")
+            public = rate_limit.limits_from_env("203.0.113.8")
+            outside = rate_limit.limits_from_env("2001:db8:2::1")
+        self.assertEqual((single.per_day, network.per_day), (None, None))
+        self.assertEqual((public.per_day, outside.per_day), (30, 30))
+        windows = rate_limit.windows_at(NOW)
+        self.assertIsNone(rate_limit.evaluate({"day": 500}, single, windows))
+        self.assertEqual(rate_limit.evaluate({"day": 500, "minute": 11}, single, windows).status_code, 429)
+        self.assertEqual(rate_limit.evaluate({"global": 10_000}, single, windows).status_code, 503)
+
     def test_enabled_only_in_production_unless_overridden(self) -> None:
         with mock.patch.dict(os.environ, {"RAG_IONIS_ENV": "production", "RAG_RATE_LIMIT_ENABLED": ""}):
             self.assertTrue(rate_limit.enabled())

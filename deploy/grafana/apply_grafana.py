@@ -456,6 +456,13 @@ def _history_price_stat(infinity_uid: str, title: str, root: str, field: str) ->
     }
 
 
+# Charts with one point per day or per week: over the dashboard's default 24 h they would show
+# "Data outside time range". They keep their own window, whatever range the dashboard shows:
+# a month for the daily judge and the weekly canary, a week for the nightly and daily batches.
+HISTORY_WINDOW = "30d"
+BATCH_WINDOW = "7d"
+
+
 def _batch_panels(infinity_uid: str, phase: str, label: str) -> list[dict]:
     """One point per batch, from the llm_batch reports of monitoring.reports: requests sent and
     answers received, send and receive time of day, then the estimated price of the last batch."""
@@ -469,7 +476,7 @@ def _batch_panels(infinity_uid: str, phase: str, label: str) -> list[dict]:
         custom=HOURLY_LINE,
         min=0,
         decimals=0,
-    )
+    ) | {"timeFrom": BATCH_WINDOW}
     times = _timeseries(
         f"{label} : heure d'envoi et de réception",
         {"x": 12, "y": 0, "w": 12, "h": 7},
@@ -478,7 +485,7 @@ def _batch_panels(infinity_uid: str, phase: str, label: str) -> list[dict]:
         # Seconds since Paris midnight, shown as HH:mm:ss: a batch ends within a minute.
         unit="clocks",
         custom=HOURLY_LINE,
-    )
+    ) | {"timeFrom": BATCH_WINDOW}
     price = _history_price_stat(infinity_uid, f"{label} : prix estimé du dernier batch", root, "cost_usd")
     return [counts, times, price]
 
@@ -667,7 +674,7 @@ def _quality_panel(infinity_uid: str, title: str, root: str, columns: list[tuple
         max=1,
         custom={"drawStyle": "line", "showPoints": "always", "spanNulls": True, "thresholdsStyle": {"mode": "line+area"}},
         thresholds={"mode": "absolute", "steps": [{"color": "red", "value": None}, {"color": "transparent", "value": 0.8}]},
-    )
+    ) | {"timeFrom": HISTORY_WINDOW}
 
 
 JUDGE_PRICE_TITLE = "LLM juge : prix estimé du dernier batch"
@@ -885,7 +892,11 @@ def _canary_history_panel(infinity_uid: str) -> dict:
     target["filterExpression"] = "canary_full_dataset == true"
     panel["fieldConfig"]["overrides"].append({
         "matcher": {"id": "byName", "options": "canary_full_dataset"},
-        "properties": [{"id": "custom.hideFrom", "value": {"viz": True, "legend": True, "tooltip": True}}],
+        "properties": [
+            {"id": "custom.hideFrom", "value": {"viz": True, "legend": True, "tooltip": True}},
+            # hideFrom keeps the field's own True/False axis: hide it too.
+            {"id": "custom.axisPlacement", "value": "hidden"},
+        ],
     })
     return panel
 

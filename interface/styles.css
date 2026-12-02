@@ -216,7 +216,6 @@ button {
   align-items: center;
   gap: 7px;
   flex: 0 0 auto;
-  margin-left: 24px;
   padding: 10px 14px;
   border: 1px solid rgba(255, 255, 255, 0.24);
   border-radius: 999px;
@@ -232,22 +231,7 @@ button {
   display: flex;
   align-items: center;
   gap: 10px;
-}
-
-.faq-link {
-  color: var(--muted-strong);
-  font-size: 13px;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.faq-link:hover {
-  color: #ffffff;
-}
-
-.faq-link:focus-visible {
-  outline: 2px solid #ffffff;
-  outline-offset: 3px;
+  margin-left: 24px;
 }
 
 .faq-page {
@@ -2064,8 +2048,11 @@ button {
     flex: 0 0 auto;
   }
 
-  .channel-link {
+  .topbar-links {
     margin-left: 0;
+  }
+
+  .channel-link {
     padding: 6px 9px;
     font-size: 11px;
   }

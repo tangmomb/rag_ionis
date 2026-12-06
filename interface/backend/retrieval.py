@@ -223,9 +223,8 @@ def append_company_filter_clauses(
 def build_prefilter_conditions(query: ExecutionPlan) -> tuple[list[str], list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
-    if query.title_hints:
-        clauses.append(TITLE_HINTS_CONTAINS_SQL)
-        params.append(query.title_hints)
+    # Title hints never reach vector_search: build_execution_plan routes any
+    # question naming a title to sql_search, so only dates filter the RAG.
     if query.published_after:
         clauses.append("v.published_at >= %s::timestamptz")
         params.append(query.published_after)

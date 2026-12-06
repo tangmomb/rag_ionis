@@ -956,18 +956,24 @@ class InterfaceAppTests(unittest.TestCase):
 
         self.assertEqual(normalized["route"], "rag")
 
-    def test_explicit_title_is_used_directly_for_rag_prefilter(self) -> None:
+    def test_rag_prefilter_only_uses_publication_dates(self) -> None:
         query = ExecutionPlan(
             raw_question="Que dit la vidéo ?",
             query_text="contenu",
             query_text_bm25="contenu",
-            title_hint="Titre exact",
+            title_hints=["Titre exact"],
+            published_after="2025-01-01",
+            published_before="2025-06-30",
         )
         clauses, params = retrieval.build_prefilter_conditions(query)
-        self.assertEqual(clauses, [retrieval.TITLE_HINTS_CONTAINS_SQL])
-        self.assertIn("regexp_replace", clauses[0])
-        self.assertIn("concat(chr(37)", clauses[0])
-        self.assertEqual(params, [["Titre exact"]])
+        self.assertEqual(
+            clauses,
+            [
+                "v.published_at >= %s::timestamptz",
+                "v.published_at <= %s::timestamptz",
+            ],
+        )
+        self.assertEqual(params, ["2025-01-01", "2025-06-30"])
 
     def test_rag_prefilter_is_empty_without_explicit_filters(self) -> None:
         query = ExecutionPlan(
